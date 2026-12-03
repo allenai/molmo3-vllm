@@ -142,9 +142,9 @@ Supporting the pointing/segmentation heads in vLLM required a significant amount
 so brace yourself if you look under the hood. Here is a high-level overview of the approach:
 
 1. **Preprocessing** Images and videos are preprocessed with the HF preprocessor's code, and vLLM inserts
-their image tokens into the prompt as normal. Grounding elements sent as JSON in the prompt are converted by the HF
-processor (`render_document`) into text and location IDs. The location ids are then encoded special tokens
-(e.g., `<|PATCH_578|>` encodes patch location 578) so the model can retrieve the ids.
+   their image tokens into the prompt as normal. Grounding elements sent as JSON in the prompt are converted by the HF
+   processor (`render_document`) into text and location ids. The location ids are then encoded as special tokens
+   (e.g., `<|PATCH_578|>` encodes patch location 578) so they can be retrieved later.
 2. **Image Embedding** `embed_multimodal` runs the vision encoder and connector, in Molmo3 this builds the
 image embeddings, image metadata (like the image size), and some additional image features that are needed for pointing/segmentation. 
 The API only supports returning the image embedding tensor; we work around this by packing the extra data with the image 
