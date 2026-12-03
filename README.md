@@ -1,10 +1,9 @@
 # Molmo3 for vLLM
 
 A [vLLM](https://github.com/vllm-project/vllm) plugin that serves Molmo3 through [vllm-omni](https://github.com/vllm-project/vllm-omni). 
-It integrates Molmo3's pointing
-and segmentation and head and can directly return points as image coordinates and masks as 
-RLE encoded JSON.
-It serves model using the huggingface checkpoint and uses the 
+It integrates Molmo3's pointing and segmentation heads and can directly return points as 
+image coordinates and masks as RLE encoded JSON.
+It serves the model using the huggingface checkpoint and uses the 
 same pre-processing and document format.
 ## Install
 
@@ -14,10 +13,9 @@ pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0
 pip install torchcodec      # for video
 ```
 
-The plugin includes a copy of the model's Hugging Face processor and config code
-(`molmo3_vllm/hf`), so it needs nothing else installed and no `--trust-remote-code`.
-
-Installing the package registers the model with vLLM through its plugin entry points, in every process vLLM starts. 
+Installing the package registers the model with vLLM through its plugin entry points.
+This repo is built to be used with the Molmo3 huggingface checkpoints and includes
+its own copy of the huggingface code so `--trust-remote-code` is not required.
 
 ## Usage 
 
@@ -52,35 +50,17 @@ response = client.chat.completions.create(
 )
 document = json.loads(response.choices[0].message.content)
 ```
+The document follows the HF format documented [here](https://huggingface.co/allenai/Molmo3-8B#grounding-output).
 
-- `json_objects`: `content` is the JSON document molmo3-hf's `processor.decode` returns. Its
-  `text` names each grounding `<points id="1">spoon</points>`, and `multi_modal` holds the
-  elements, with pixel and normalized coordinates (masks as COCO RLE):
-
-  ```python
-  {"text": "<points id=\"1\">spoon</points>",
-   "multi_modal": [{"type": "points", "label": "spoon", "grounding_id": 1, "confidence": 0.999,
-                    "coordinates": [{"mm_ix": 0, "x": 366.8, "y": 281.5, "x_norm": 0.611, "y_norm": 0.704}],
-                    "text": "<points coords=\"<|PATCH_578|><|SUBPATCH_0|><|LOC_1|>1<|PATCH_32768|>\">spoon</points>"}],
-   "type": "text"}
-  ```
-
-  The element types and their fields are listed in the
-  [molmo3-hf README](https://github.com/allenai/molmo3-hf#pointing-and-segmentation): points,
-  3D points, points with normals, video points and tracks, segmentation masks, 3D boxes and
-  predicted cameras. A 3D box's `center` is lifted into camera coordinates when the model predicted
-  a camera for the image; otherwise it has its `center_2d` pixel, `depth`, size and rotation.
-- `grounding_tokens`: `content` is the generated text with each grounding in extended tokens
-  (`<|PATCH_578|><|SUBPATCH_0|><|LOC_1|>`), and the same elements are in `message.grounding`.
-- Not set: `content` is the extended-token text alone.
-
-Streaming works in every mode; a grounded span is held back until its tag closes.
+Streaming works in every mode; a grounded span is held back until its tag closes so its
+tokens will come in a burst.
 
 ### Input points
 
-Points given in a prompt go in a text part as a JSON object with a `multi_modal` list, the same
-element format the output uses. Coordinates may be pixels (`x`, `y`) or normalized (`x_norm`,
-`y_norm`), and `mm_ix` names the image:
+The server can accept a JSON input in the same document format with the grounding elements
+stored in `multi_modal` and text in `text`. 
+Coordinates may be pixels (`x`, `y`) or normalized (`x_norm`, `y_norm`), and `mm_ix` names the image
+index:
 
 ```python
 points = {"type": "points", "coordinates": [{"mm_ix": 0, "x_norm": 0.4, "y_norm": 0.25},
@@ -90,8 +70,8 @@ content = [{"type": "image_url", "image_url": {"url": image_url}},
            {"type": "text", "text": json.dumps({"multi_modal": [points]})}]
 ```
 
-The server renders the object as the model's grounding tokens before the prompt is tokenized. A
-point may only name an image that comes before it in the conversation.
+The server translates the object into the special tokens the model uses to represent
+grounding elements by calling HF preprocessor as described [here](https://huggingface.co/allenai/Molmo3-8B#grounding-input).
 
 ### Multi-turn
 
@@ -102,13 +82,11 @@ messages.append({"role": "assistant", "content": response.choices[0].message.con
 messages.append({"role": "user", "content": "Now point to its nose."})
 ```
 
-The server rebuilds the text the model generated, groundings included, from each element's `text`.
-
 ### Video
 
 One video per prompt, as a `video_url` part (an `http(s)://`, `data:` or allowed `file://` URL).
-Frames are sampled the way molmo3-hf's `load_video` samples them (up to 128 frames, at most 2 fps),
-and each frame's time is printed in the prompt, so video points and tracks carry `time` in seconds.
+Frames are sampled following Molmo's default (up to 128 frames, at most 2 fps),
+with each frame's time added to the prompt.
 
 ## Tests
 
@@ -126,7 +104,7 @@ vLLM because it lets a model keep state per request across decode steps and retu
 alongside the tokens, which the grounding head needs.
 
 Supporting the pointing/segmentation heads in vLLM required a significant amount of hacking 
-so brace yourself. Here is a high-level overview of the approach here:
+so brace yourself if you look under the hood. Here is a high-level overview of the approach:
 
 1. **Image Embedding** `embed_multimodal` runs the vision encoder and connector, in Molmo3 this builds the
 image embeddings, image metadata (like the image size), and some additional image features that are needed for pointing/segmentation. 
@@ -158,7 +136,7 @@ so they can be returned as text or token ids, which is convenient for handling m
 In the `json_objects` setting the handler decodes the locations into point coordinates, computes RLE encodings of the masks, and returns 
 them as a document. When streaming, a grounded span is held back until its tag closes.
 
-### Workarounds in vLLM and vllm-omni
+### Workarounds in vllm and vllm-omni
 
 When the plugin registers it will patch running vLLM processes with:
 
@@ -184,5 +162,5 @@ When the plugin registers it will patch running vLLM processes with:
 difficulty of making them work with the grounding head. `PIECEWISE` is forced instead.
 - Prefix caching, pipeline parallelism, and speculative decoding are also not supported for the same reason.
 - Requests that ask for `logprobs` fail (vllm-omni's chat path does not return them for this model).
-- The plugin patches vLLM and vllm-omni internals, so versions other than 0.26.0 are not supported.
+- The plugin patches vLLM and vllm-omni internals, so versions other than 0.26.0 might not work.
 - Beam search is not supported.
