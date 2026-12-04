@@ -62,6 +62,17 @@ def processor_settings(model_path: str, overrides: Mapping[str, object] | None =
     return settings
 
 
+def request_max_crops(model_path: str, request) -> int:
+    """The `max_crops` a chat request's images are preprocessed with.
+
+    A request's `mm_processor_kwargs` reach `_call_hf_processor` as overrides, so anything that
+    places or decodes a point on the same images has to read them too.
+    """
+    overrides = getattr(request, "mm_processor_kwargs", None)
+    return processor_settings(model_path, overrides if isinstance(overrides, Mapping) else None)[
+        "max_crops"]
+
+
 def exif_transpose(image):
     return ImageOps.exif_transpose(image) if isinstance(image, Image) else image
 
