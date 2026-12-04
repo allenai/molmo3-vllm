@@ -59,7 +59,7 @@ response = client.chat.completions.create(
     extra_body={"vllm_xargs": {"grounding": "json_objects"}},
 )
 document = json.loads(response.choices[0].message.content)
-print(document["text"])                               # <points id="1">spoon.</points>
+print(document["text"])                               # <points id="1">spoon</points>
 print(document["multi_modal"][0]["coordinates"][0])   # {'mm_ix': 0, 'x': 366.8, 'y': 281.5, ...}
 ```
 
@@ -71,7 +71,7 @@ The other two modes return the model's "raw" text, in which each point is writte
 tokens that name the image patch, the sub-patch and the location within it:
 
 ```
-<points coords="<|PATCH_578|><|SUBPATCH_0|><|LOC_1|>1<|PATCH_32768|>">spoon.</points>
+<points coords="<|PATCH_578|><|SUBPATCH_0|><|LOC_1|>1<|PATCH_32768|>">spoon</points>
 ```
 
 `grounding_tokens` also returns the decoded elements as `response.choices[0].message.grounding`.
