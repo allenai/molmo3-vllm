@@ -47,7 +47,8 @@ N_SUBPATCH_EXT = 9   # sub-patches per pooled token, up to video's 3x3
 
 # The tags `extract_grounding` decodes, each with its own label / closing-tag rules
 TAG_RES = [re.compile(x, re.DOTALL) for x in (
-    r'<(tracks|bboxes|box3d) coords="([^"]+)">(.*?)</(?:tracks|bboxes|seg|point|box3d)>',
+    r'<(bboxes) coords="([^"]+)">(.*?)</(?:bboxes|seg|point)>',
+    r'<(box3d|tracks) coords="([^"]+)"(?:/>|>(?:([^<]*)</\1>)?)',
     r'<(points|trace) coords="([^"]+)"(?:/>|>(?:([^<]*)</(?:points?|trace)>)?)',
     r'<(seg) coords="([^"]+)"(?:/>|>(?:([^<]*)</seg>)?)',
     r'<(points3d) coords="([^"]+)"(?:/>|>(?:([^<]*)</points3d>)?)',
@@ -890,9 +891,12 @@ class Molmo3Processor:
             t0, m0 = before.count(POINT_LOC), before.count(SEG_MASK)
             span_triples = triples[t0:t0 + coords.count(POINT_LOC)]
             n_masks = coords.count(SEG_MASK)
-            element = self._element(tag.group(1), coords, tag.group(3) or None, span_triples,
-                                    masks[m0:m0 + n_masks], anchors[m0:m0 + n_masks], metadata,
-                                    mask_threshold)
+            if coords.strip() in (POINT_PATCH, CENTER_PATCH):
+                element = self._empty_element(tag.group(1), coords, tag.group(3) or None, metadata)
+            else:
+                element = self._element(tag.group(1), coords, tag.group(3) or None, span_triples,
+                                        masks[m0:m0 + n_masks], anchors[m0:m0 + n_masks], metadata,
+                                        mask_threshold)
             if element is None:
                 continue   # left in the text as generated, like vLLM
             element["text"] = self._extended_tag(tag.group(0), span_triples, anchors[m0:m0 + n_masks])
@@ -946,6 +950,27 @@ class Molmo3Processor:
             if at >= 0 and f"</{kind}>" not in text[at:] and '"/>' not in text[at:]:
                 cut = min(cut, at)
         return text[:cut]
+
+    def _empty_element(self, kind, coords, label, metadata) -> Optional[dict]:
+        """A "found none" tag, whose coords are only the end-of-points token, as an element with
+        no coordinates, so its text can be sent back in a later turn."""
+        is_video = "timestamps" in metadata[0]
+        if kind == "box3d" or (kind == "tracks" and CENTER_PATCH in coords):
+            return self._make_element("bounding_boxes_3d", metadata, label=label, coordinates=[])
+        if kind == "tracks":
+            return self._make_element("video_tracks", metadata, label=label, coordinates=[])
+        if kind == "seg":
+            return self._make_element("segmentation", metadata, label=label, masks=[])
+        if kind == "points3d":
+            return self._make_element("points_3d", metadata, label=label, coordinates=[])
+        if kind == "pointsn":
+            return self._make_element("points_normal", metadata, label=label, coordinates=[], flags=[])
+        if kind in ("points", "trace"):
+            if is_video:
+                return self._make_element("video_points", metadata, label=label, coordinates=[])
+            return self._make_element("points", metadata, label=label, coordinates=[],
+                                      ordered=kind == "trace")
+        return None
 
     def _element(self, kind, coords, label, triples, masks, anchors, metadata, mask_threshold):
         """One tag as a vLLM `json_objects` element, or None when it decodes to nothing."""

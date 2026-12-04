@@ -1,4 +1,5 @@
 """A completion and its payload decode, through molmo3-hf, back to the pixels a point was put at."""
+import json
 import sys
 import types
 from types import SimpleNamespace
@@ -125,3 +126,26 @@ def test_no_image_is_plain_text():
     tokenizer = PieceTokenizer("Hello.")
     assert decode_request(output, tokenizer, max_crops=8) == {
         "text": "Hello.", "multi_modal": [], "type": "text"}
+
+
+@pytest.mark.parametrize("tag,kind", [
+    ('<points coords="<|POINT_PATCH|>">dogs</points>', "points"),
+    ('<seg coords="<|POINT_PATCH|>">dogs</seg>', "segmentation"),
+    ('<box3d coords="<|CENTER_PATCH|>">dogs</box3d>', "bounding_boxes_3d"),
+])
+def test_a_found_none_answer_can_be_sent_back(tag, kind):
+    """A tag holding only the end-of-points token decodes to an empty element, so the next turn can
+    echo the document; left as raw text, its standard token made every later turn a 400."""
+    from molmo3_vllm.serving import rewrite_echoed_groundings, validate_extended_text
+
+    output, tokenizer = completion(f"None here: {tag}", [], [image_crop(640, 480)])
+    output.multimodal_output["no_point"] = torch.tensor([0.9])
+    document = decode_request(output, tokenizer, max_crops=8)
+    (element,) = document["multi_modal"]
+    assert element["type"] == kind and element["label"] == "dogs"
+    assert element["confidence"] == pytest.approx(0.1)
+
+    messages = [{"role": "assistant", "content": json.dumps(document)}]
+    assert rewrite_echoed_groundings(messages) == 1
+    assert "_32768|>" in messages[0]["content"]
+    assert validate_extended_text(messages[0]["content"]) is None
