@@ -496,7 +496,7 @@ class Molmo3Processor:
         self.tokenizer.save_pretrained(path)
         config = dict(
             image_processor=self._sub_config(
-                IMAGE_POOLING, image_processor_type="Molmo3ImageProcessor", max_crops=self.max_crops,
+                IMAGE_POOLING, image_processor_type="Molmo2ImageProcessor", max_crops=self.max_crops,
                 overlap_margins=list(OVERLAP_MARGINS)),
             processor_class="Molmo3Processor",
             subpatch_location_size=4,
