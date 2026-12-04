@@ -128,6 +128,7 @@ from molmo3_vllm.processing import (
     Molmo3MultiModalProcessor,
     Molmo3ProcessingInfo,
     processor_settings,
+    request_max_crops,
 )
 from molmo3_vllm.scheduler import install as install_scheduler_patch
 from molmo3_vllm.step_tokens import StepTokens
@@ -3000,12 +3001,15 @@ def _extended_text_or_none(output, tokenizer, config):
         return None
 
 
-def _input_point_renderer(messages, model_path):
+def _input_point_renderer(messages, model_path, max_crops: int | None = None):
     """`render_document(document, images_before)` for `place_input_points`: molmo3-hf's, against
-    every image in `messages`, sized from its URL the first time a point needs it."""
+    every image in `messages`, sized from its URL the first time a point needs it. `max_crops` is
+    the one the request's images are preprocessed with (`request_max_crops`)."""
     from molmo3_vllm.hf import Molmo3Processor
 
-    processor = Molmo3Processor(None, max_crops=processor_settings(model_path)["max_crops"])
+    if max_crops is None:
+        max_crops = processor_settings(model_path)["max_crops"]
+    processor = Molmo3Processor(None, max_crops=max_crops)
     sizes = None
 
     def render(document, images_before):
@@ -3149,7 +3153,8 @@ def _patch_chat_request() -> None:
         model_path = getattr(getattr(self, "model_config", None), "model", None)
         try:
             placed = await asyncio.to_thread(
-                place_input_points, messages, _input_point_renderer(messages, model_path))
+                place_input_points, messages,
+                _input_point_renderer(messages, model_path, request_max_crops(model_path, request)))
             if placed:
                 print(f"[molmo3] grounding: placed {placed} given point object(s)", flush=True)
         except ValueError as problem:
@@ -3298,7 +3303,7 @@ def _patch_serving_chat_grounding() -> None:
         choices, *rest = result
         # Index-aligned: the original builds one choice per entry of `final_res.outputs`, in order.
         outputs = omni_outputs.request_output.outputs
-        max_crops = processor_settings(self.model_config.model)["max_crops"]
+        max_crops = request_max_crops(self.model_config.model, request)
         for choice, output in zip(choices, outputs):
             document = decode_request(
                 output, tokenizer, max_crops=max_crops,
@@ -3391,7 +3396,7 @@ def _patch_serving_chat_stream_grounding() -> None:
                 yield output
 
         bound.arguments["result_generator"] = tee()
-        max_crops = processor_settings(self.model_config.model)["max_crops"]
+        max_crops = request_max_crops(self.model_config.model, request)
         rewriters = (_ExtendedStreamRewriters(tokenizer, hf_config, mode, max_crops) if extended
                      else _StreamRewriters(tokenizer, hf_config, mode, max_crops))
 
