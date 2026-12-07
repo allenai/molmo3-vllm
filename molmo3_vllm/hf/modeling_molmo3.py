@@ -413,7 +413,7 @@ class Molmo3PreTrainedModel(PreTrainedModel):
     base_model_prefix = "model"
     supports_gradient_checkpointing = False
     _no_split_modules = ["Molmo3DecoderLayer", "Molmo3VitBlock"]
-    _skip_keys_device_placement = "past_key_values"
+    _skip_keys_device_placement = ["past_key_values", "cache"]
     _supports_sdpa = True
     _supports_flex_attn = True
     _supports_attention_backend = True
@@ -723,9 +723,11 @@ class Molmo3Model(Molmo3PreTrainedModel):
         elif grounding_state is not None and grounding_state.cache is not None and not is_prefill:
             x = self.add_grounding_feedback(x, grounding_state)
 
+        mask_params = inspect.signature(create_causal_mask).parameters
+        cache_arg = "cache" if "cache" in mask_params else "past_key_values"   # renamed in 5.26
         mask_kwargs = dict(config=cfg.text_config, inputs_embeds=x, attention_mask=attention_mask,
-                           past_key_values=past_key_values, position_ids=position_ids)
-        if "cache_position" in inspect.signature(create_causal_mask).parameters:
+                           position_ids=position_ids, **{cache_arg: past_key_values})
+        if "cache_position" in mask_params:
             mask_kwargs["cache_position"] = torch.arange(past_len, past_len + L, device=x.device)
         if is_prefill:
             mask_kwargs["or_mask_function"] = self.bidirectional_mask_fn(input_ids)
@@ -759,7 +761,9 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
     def forward(self, input_ids, attention_mask=None, position_ids=None, past_key_values=None,
                 pixel_values=None, token_pooling=None, patch_pos_ids=None, input_point_ids=None,
                 use_cache=True, logits_to_keep=0,
-                grounding_state: Optional[Molmo3GroundingState] = None, **kwargs):
+                grounding_state: Optional[Molmo3GroundingState] = None, cache=None, **kwargs):
+        if past_key_values is None:
+            past_key_values = cache   # transformers >= 5.26 passes the KV cache as `cache`
         hidden, past_key_values = self.model(
             input_ids, attention_mask=attention_mask, position_ids=position_ids,
             past_key_values=past_key_values, pixel_values=pixel_values,
@@ -772,7 +776,9 @@ class Molmo3ForConditionalGeneration(Molmo3PreTrainedModel, GenerationMixin):
         if state is not None and state.cache is not None:
             logits = self.resolve_grounding(input_ids[:, -1], self.model.x_norm(hidden[:, -1]), logits, state)
             state.prev_token = input_ids[:, -1]
-        return CausalLMOutputWithPast(logits=logits, past_key_values=past_key_values)
+        # transformers >= 5.26 names the field `cache`, and warns on `past_key_values`
+        field = "cache" if "cache" in CausalLMOutputWithPast.__dataclass_fields__ else "past_key_values"
+        return CausalLMOutputWithPast(logits=logits, **{field: past_key_values})
 
     @torch.no_grad()
     def resolve_grounding(self, tokens, h, logits, state: Molmo3GroundingState):
