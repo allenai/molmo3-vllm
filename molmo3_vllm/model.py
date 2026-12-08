@@ -25,7 +25,7 @@ import json
 import math
 import os
 import sys
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, fields
 from functools import partial
 from itertools import islice
@@ -3075,6 +3075,28 @@ def _video_loader_defaults(model_config) -> dict:
             VIDEO_LOADER_KEY: {"max_frames": settings["max_frames"], "max_fps": settings["max_fps"]}}
 
 
+def _request_video_loader_kwargs(request, model_path) -> dict | None:
+    """The request's `media_io_kwargs` with its own `max_frames` / `max_fps` handed to the `molmo3`
+    loader, or None when it sets neither.
+
+    The loader samples the frames, so `mm_processor_kwargs` reach it only through here: the
+    processor never re-samples what this loader returns (`do_sample_frames=False`). A
+    `media_io_kwargs` the request gives for the loader itself still wins.
+    """
+    overrides = getattr(request, "mm_processor_kwargs", None)
+    if not isinstance(overrides, Mapping) or all(
+            overrides.get(k) is None for k in ("max_frames", "max_fps")):
+        return None
+    settings = processor_settings(model_path, overrides)
+    media = dict(getattr(request, "media_io_kwargs", None) or {})
+    video = dict(media.get("video") or {})
+    video[VIDEO_LOADER_KEY] = {"max_frames": settings["max_frames"],
+                               "max_fps": settings["max_fps"],
+                               **(video.get(VIDEO_LOADER_KEY) or {})}
+    media["video"] = video
+    return media
+
+
 def _patch_chat_request() -> None:
     """Fix up a chat request before vllm-omni turns it into sampling params. Two jobs.
 
@@ -3112,6 +3134,13 @@ def _patch_chat_request() -> None:
             media["video"] = {**_video_loader_defaults(self.model_config), **media.get("video", {})}
             mm_config.media_io_kwargs = media
             _VIDEO_LOADER_CONFIGURED.add(id(mm_config))
+        try:
+            media = _request_video_loader_kwargs(
+                request, getattr(getattr(self, "model_config", None), "model", None))
+            if media is not None:
+                request.media_io_kwargs = media
+        except Exception as e:
+            print(f"[molmo3] could not apply the request's video settings: {e!r}", flush=True)
         resolved = resolve_max_tokens(request)
         if resolved is not None:
             try:

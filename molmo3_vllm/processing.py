@@ -281,18 +281,27 @@ class Molmo3ProcessingInfo(BaseProcessingInfo):
         n_videos = max(mm_counts.get("video", 0), 1)
         return max(min(seq_len // per_frame // n_videos, max_frames), 1)
 
-    def video_timestamps(self, metadata: Mapping[str, object], do_sample_frames=None) -> list:
-        """The time of each frame the model is shown, as the prompt prints it."""
+    def video_frame_plan(self, metadata: Mapping[str, object],
+                         mm_kwargs: Mapping[str, object] | None = None) -> tuple:
+        """`(indices, timestamps)` for one video under a request's `mm_kwargs`.
+
+        `indices` selects the frames to show from those the loader returned, or is None when the
+        loader already sampled them; `timestamps` is the time of each shown frame, as the prompt
+        prints it. The one place both `_call_hf_processor` and `_get_prompt_updates` decide this,
+        so the frames and the prompt cannot disagree.
+        """
+        mm_kwargs = mm_kwargs or {}
         fps = float(metadata["fps"])
-        if do_sample_frames is None:
-            do_sample_frames = metadata.get("do_sample_frames", False)
-        if do_sample_frames:
-            settings = self.get_settings()
-            indices = uniform_frame_indices(int(metadata["total_num_frames"]), fps,
-                                            settings["max_frames"], settings["max_fps"])
-        else:
-            indices = metadata["frames_indices"]
-        return [float(i) / fps for i in indices]
+        do_sample = mm_kwargs.get("do_sample_frames")
+        if do_sample is None:
+            do_sample = metadata.get("do_sample_frames", False)
+        if not do_sample:
+            return None, [float(i) / fps for i in metadata["frames_indices"]]
+        # The request's own max_frames / max_fps, as the frames are selected with
+        settings = self.get_settings(**mm_kwargs)
+        indices = uniform_frame_indices(int(metadata["total_num_frames"]), fps,
+                                        settings["max_frames"], settings["max_fps"])
+        return indices, [float(i) / fps for i in indices]
 
 
 class Molmo3DummyInputsBuilder(BaseDummyInputsBuilder[Molmo3ProcessingInfo]):
@@ -437,12 +446,13 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
         lists = {k: [] for k in keys}
         for frames, metadata in videos:
             frames = np.asarray(frames)
-            do_sample = mm_kwargs.get("do_sample_frames", metadata.get("do_sample_frames", False))
-            timestamps = self.info.video_timestamps(metadata, do_sample)
-            if do_sample:
-                settings = self.info.get_settings(**mm_kwargs)
-                frames = frames[uniform_frame_indices(len(frames), float(metadata["fps"]),
-                                                      settings["max_frames"], settings["max_fps"])]
+            indices, timestamps = self.info.video_frame_plan(metadata, mm_kwargs)
+            if indices is not None:
+                if len(frames) != int(metadata["total_num_frames"]):
+                    raise ValueError(f"Molmo3: {len(frames)} frames for a video whose metadata "
+                                     f"says {metadata['total_num_frames']}, so frames cannot be "
+                                     "sampled by time")
+                frames = frames[indices]
             if len(timestamps) != len(frames):
                 raise ValueError(f"Molmo3: {len(timestamps)} frame times for {len(frames)} frames")
             n = len(frames)
@@ -523,8 +533,7 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
 
         def video_replacement(item_idx: int):
             _, metadata = mm_items["video"][item_idx]
-            timestamps = self.info.video_timestamps(
-                metadata, hf_processor_mm_kwargs.get("do_sample_frames"))
+            _, timestamps = self.info.video_frame_plan(metadata, hf_processor_mm_kwargs)
             return PromptUpdateDetails.select_token_ids(
                 video_token_ids(timestamps, config, tokenizer, self.info.get_tokens_per_frame()), embedded)
 
