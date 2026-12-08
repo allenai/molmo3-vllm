@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
-"""vLLM multimodal processing for Molmo3, built on molmo3-hf's image and video preprocessing.
+"""vLLM multimodal processing for Molmo3, built on transformers' image and video preprocessing.
 
 `_call_hf_processor` tokenizes the prompt and preprocesses the pixels; vLLM inserts each image's
 and video's tokens itself, from `_get_prompt_updates`, so the token layout has one source here.
 """
-import json
 import os
 from collections.abc import Mapping, Sequence
 from functools import lru_cache
@@ -15,10 +14,6 @@ from PIL import ImageOps
 from PIL.Image import Image
 from transformers import BatchFeature
 
-from molmo3_vllm.hf.processing_molmo3 import (
-    CROP_SIZE, GRID, IMAGE_PROMPT, N_PATCHES, VIDEO_POOLING, VIDEO_PROMPT, image_layout,
-    preprocess_image, preprocess_video, sample_times, OVERLAP_MARGINS, PATCH_SIZE,
-)
 from vllm.config.multimodal import BaseDummyOptions, VideoDummyOptions
 from vllm.inputs import MultiModalDataDict
 from vllm.logger import init_logger
@@ -33,24 +28,31 @@ from vllm.multimodal.processing import (
 from vllm.multimodal.processing.dummy_inputs import BaseDummyInputsBuilder
 from vllm.multimodal.processing.processor import MultiModalProcessingInfo
 
+from molmo3_vllm.document import image_num_tokens, load_processor
 from molmo3_vllm.state import INDEX_DIGITS
 
 logger = init_logger(__name__)
 
-#: The settings `processor_config.json` may set, and molmo3-hf's defaults for them
+IMAGE_PROMPT = "<|image|>"
+VIDEO_PROMPT = "<|video|>"
+
+#: The settings a request may override, and the defaults when the checkpoint sets none
 PROCESSOR_DEFAULTS = dict(max_crops=8, max_frames=128, max_fps=2.0)
 
 
 @lru_cache(maxsize=8)
 def _processor_config(model_path: str) -> dict:
-    path = os.path.join(model_path, "processor_config.json")
-    if not os.path.isfile(path):
+    """The checkpoint's `max_crops`, `max_frames` and `max_fps`, from its processor."""
+    if not model_path:
         return {}
-    with open(path) as f:
-        config = json.load(f)
-    # Either layout molmo3-hf reads (flat, or nested `image_processor` / `video_processor`)
-    from molmo3_vllm.hf import Molmo3Processor
-    return {k: v for k, v in Molmo3Processor._read_config(config).items() if k in PROCESSOR_DEFAULTS}
+    try:
+        processor = load_processor(model_path)
+    except OSError:
+        return {}
+    image, video = processor.image_processor, processor.video_processor
+    config = dict(max_crops=getattr(image, "max_crops", None), max_frames=getattr(video, "num_frames", None),
+                  max_fps=getattr(video, "max_fps", None))
+    return {k: v for k, v in config.items() if v is not None}
 
 
 def processor_settings(model_path: str, overrides: Mapping[str, object] | None = None) -> dict:
@@ -127,9 +129,9 @@ def image_embed_token_ids(grid, config) -> list:
     return [config.image_patch_id if t == low else t for t in image_token_ids(grid, config)]
 
 
-def video_token_ids(timestamps, config, tokenizer) -> list:
+def video_token_ids(timestamps, config, tokenizer, tokens_per_frame: int) -> list:
     """A video's tokens: one start/end pair around all frames, each frame after its time."""
-    per_frame = [config.image_patch_id] * len(_video_pooling())
+    per_frame = [config.image_patch_id] * tokens_per_frame
     ids = [config.frame_start_token_id]
     for i, t in enumerate(timestamps):
         ids += tokenizer.encode(f"{' ' if i else ''}{t:.1f} ", add_special_tokens=False)
@@ -137,20 +139,65 @@ def video_token_ids(timestamps, config, tokenizer) -> list:
     return ids + [config.frame_end_token_id]
 
 
-def video_embed_token_ids(n_frames: int, config) -> list:
+def video_embed_token_ids(n_frames: int, config, tokens_per_frame: int) -> list:
     """The embedded positions of `video_token_ids`: the frame tokens, without the time text."""
-    return ([config.frame_start_token_id] + [config.image_patch_id] * (len(_video_pooling()) * n_frames)
+    return ([config.frame_start_token_id] + [config.image_patch_id] * (tokens_per_frame * n_frames)
             + [config.frame_end_token_id])
 
 
-@lru_cache(maxsize=1)
-def _video_pooling() -> np.ndarray:
-    from molmo3_vllm.hf.processing_molmo3 import pool_windows
-    return pool_windows(np.arange(N_PATCHES).reshape(GRID, GRID), VIDEO_POOLING)
+def video_tokens_per_frame(processor) -> int:
+    """Pooled tokens per video frame: every frame is resized to the same size."""
+    vp = processor.video_processor
+    pool_h, pool_w = vp.pooling_size
+    return (-(-vp.size.height // vp.patch_size // pool_h)) * (-(-vp.size.width // vp.patch_size // pool_w))
+
+
+def sample_times(duration: float, max_frames: int, max_fps: float) -> np.ndarray:
+    """Every `1/max_fps` seconds, or `max_frames` evenly spaced times when that would not fit, as
+    Molmo3 was trained."""
+    if max_frames / max_fps >= duration:
+        times = np.arange(0.0, duration, 1 / max_fps)
+    else:
+        times = np.linspace(0, duration, num=max_frames, endpoint=False, dtype=np.float64)
+    return times if len(times) else np.zeros(1)
+
+
+def load_video(path: str, max_frames: int = 128, max_fps: float = 2.0) -> dict:
+    """Decode the frames at `sample_times`; returns `{"frames": [T, H, W, 3] uint8, "timestamps": [T]}`."""
+    try:
+        from torchcodec.decoders import VideoDecoder
+    except ImportError:
+        return _load_video_pyav(path, max_frames, max_fps)
+    decoder = VideoDecoder(path, seek_mode="exact", num_ffmpeg_threads=0)
+    meta = decoder.metadata
+    times = sample_times(meta.duration_seconds, max_frames, max_fps)
+    offset = meta.begin_stream_seconds_from_content
+    lo, hi = offset + 1e-6, meta.end_stream_seconds_from_content - 1e-6
+    played = [max(lo, min(hi, float(t) + offset)) for t in times]
+    frames = decoder.get_frames_played_at(played).data.numpy().transpose(0, 2, 3, 1)
+    return dict(frames=frames, timestamps=times)
+
+
+def _load_video_pyav(path: str, max_frames: int, max_fps: float) -> dict:
+    try:
+        import av
+    except ImportError:
+        raise ImportError("video loading needs torchcodec or PyAV (`pip install torchcodec` or `av`)")
+    with av.open(path) as container:
+        stream = container.streams.video[0]
+        frames = list(container.decode(video=0))
+        start = float(frames[0].pts * stream.time_base)
+        ends = np.array([float(f.pts * stream.time_base) - start for f in frames[1:]])
+        fps = float(stream.average_rate or stream.guessed_rate)
+        duration = float(frames[-1].pts * stream.time_base) - start + 1 / fps
+        times = sample_times(duration, max_frames, max_fps)
+        ix = np.minimum(np.searchsorted(np.append(ends, duration), times, side="right"), len(frames) - 1)
+        video = np.stack([frames[i].to_ndarray(format="rgb24") for i in ix])
+    return dict(frames=video, timestamps=times)
 
 
 def uniform_frame_indices(n_frames: int, fps: float, max_frames: int, max_fps: float) -> np.ndarray:
-    """Frame indices for molmo3-hf's time sampling, for a loader that returned every frame."""
+    """Frame indices for `sample_times`, for a loader that returned every frame."""
     times = sample_times(n_frames / fps, max_frames, max_fps)
     return np.minimum(np.round(times * fps).astype(int), n_frames - 1)
 
@@ -177,22 +224,33 @@ class Molmo3ProcessingInfo(BaseProcessingInfo):
         return model_settings(self.ctx.model_config, overrides)
 
     def get_hf_processor(self, **kwargs):
-        from molmo3_vllm.hf import Molmo3Processor
-        return Molmo3Processor(self.get_tokenizer(), **self.get_settings(**kwargs))
+        return load_processor(self.ctx.model_config.model)
+
+    def get_image_grid(self, width: int, height: int, max_crops: int) -> list:
+        """`[low_res_h, low_res_w, h, w]` in pooled tokens, for an image of that size."""
+        grid, _ = self.get_hf_processor().image_processor.get_image_grid_and_crops(
+            height, width, {"max_crops": max_crops})
+        return grid
 
     def get_num_image_tokens(self, *, image_width: int, image_height: int, max_crops: int) -> int:
-        low_h, low_w, h, w = image_layout(image_height, image_width, max_crops)["grid"]
+        low_h, low_w, h, w = self.get_image_grid(image_width, image_height, max_crops)
         return 2 + low_h * low_w + 2 + h * (w + 1)
+
+    def get_tokens_per_frame(self) -> int:
+        return video_tokens_per_frame(self.get_hf_processor())
 
     def get_num_video_tokens(self, *, num_frames: int) -> int:
         # The time text before each frame is a few tokens; 6 is an upper bound for `12345.6 `
-        return 2 + num_frames * (len(_video_pooling()) + 6)
+        return 2 + num_frames * (self.get_tokens_per_frame() + 6)
 
     def get_image_size_with_most_features(self) -> ImageSize:
         max_crops = self.get_settings()["max_crops"]
-        left, right = OVERLAP_MARGINS
-        margin = PATCH_SIZE * (left + right)
-        window = (GRID - left - right) * PATCH_SIZE
+        image_processor = self.get_hf_processor().image_processor
+        left, right = image_processor.overlap_margins
+        patch_size = image_processor.patch_size
+        grid = image_processor.size.height // patch_size
+        margin = patch_size * (left + right)
+        window = (grid - left - right) * patch_size
         best, best_size = 0, None
         for i in range(1, max_crops + 1):
             for j in range(1, max_crops // i + 1):
@@ -245,7 +303,8 @@ class Molmo3DummyInputsBuilder(BaseDummyInputsBuilder[Molmo3ProcessingInfo]):
             overrides = mm_options.get("video")
             if isinstance(overrides, VideoDummyOptions) and overrides.num_frames:
                 n_frames = max(min(n_frames, overrides.num_frames), 2)
-            videos = self._get_dummy_videos(width=CROP_SIZE, height=CROP_SIZE, num_frames=n_frames,
+            size = self.info.get_hf_processor().video_processor.size
+            videos = self._get_dummy_videos(width=size.width, height=size.height, num_frames=n_frames,
                                             num_videos=n_videos)
         return {"image": images, "video": videos}
 
@@ -330,41 +389,34 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
 
     def _process_images(self, images, max_crops: int) -> dict:
         config = self.info.get_hf_config()
-        pixels, pooling, pos, grids, sizes, n_crops = [], [], [], [], [], []
-        t_offset = 0
-        for image in images:
-            image = exif_transpose(image)
-            size = image_size(image)
-            part = preprocess_image(image, max_crops)
-            layout = image_layout(size.height, size.width, max_crops)
-            # The patch `t` continues across a prompt's images, as in molmo3-hf's batching
-            p = part["patch_pos_ids"].copy()
-            p[..., 0] += t_offset
-            t_offset = int(p[..., 0].max()) + 1
-            pixels.append(torch.from_numpy(part["pixels"]))
-            pooling.append(torch.from_numpy(part["token_pooling"]))
-            pos.append(torch.from_numpy(p))
-            grids.append(list(layout["grid"]))
-            sizes.append([size.width, size.height])
-            n_crops.append(len(part["pixels"]))
-        grids = torch.tensor(grids, dtype=torch.long)
-        n_crops = torch.tensor(n_crops, dtype=torch.long)
+        processor = self.info.get_hf_processor()
+        images = [exif_transpose(image) for image in images]
+        sizes = [list(image_size(image)) for image in images]
+        # Together, so the patch `t` continues across a prompt's images
+        out = processor(text=processor.image_token * len(images), images=images, max_crops=max_crops,
+                        return_tensors="pt")
+        grids = out["image_grids"].long()
+        n_crops = out["image_num_crops"].long()
         tokens = [torch.tensor(image_embed_token_ids(g, config), dtype=torch.long) for g in grids]
         return dict(
-            pixel_values=torch.cat(pixels),
-            image_token_pooling=torch.cat(pooling).long(),
-            image_patch_pos_ids=torch.cat(pos).long(),
+            pixel_values=_to_uint8(out["pixel_values"]),
+            image_token_pooling=out["image_token_pooling"].long(),
+            image_patch_pos_ids=out["image_position_ids"].long(),
             image_grids=grids,
             image_original_sizes=torch.tensor(sizes, dtype=torch.long),
             image_num_crops=n_crops,
             image_num_pooled_patches=grids[:, :2].prod(dim=1) + grids[:, 2:].prod(dim=1),
-            image_num_patches=n_crops * N_PATCHES,
+            image_num_patches=n_crops * out["pixel_values"].shape[1],
             image_tokens=torch.cat(tokens),
             num_image_tokens=torch.tensor([len(t) for t in tokens], dtype=torch.long),
         )
 
     def _process_videos(self, videos, mm_kwargs) -> dict:
+        from transformers.video_utils import VideoMetadata
+
         config = self.info.get_hf_config()
+        processor = self.info.get_hf_processor()
+        tokens_per_frame = self.info.get_tokens_per_frame()
         keys = ("pixel_values_videos", "video_token_pooling", "video_patch_pos_ids",
                 "video_timestamps", "video_original_sizes", "video_num_crops",
                 "video_num_pooled_patches", "video_num_patches", "video_tokens", "num_video_tokens")
@@ -379,24 +431,28 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
                                                       settings["max_frames"], settings["max_fps"])]
             if len(timestamps) != len(frames):
                 raise ValueError(f"Molmo3: {len(timestamps)} frame times for {len(frames)} frames")
-            part = preprocess_video(dict(frames=frames, timestamps=np.asarray(timestamps)))
-            pooling = torch.from_numpy(part["token_pooling"]).long()
+            n = len(frames)
+            # The prompt's frame times are built in `_get_prompt_updates`; the processor only needs
+            # the frames, so its metadata is a placeholder
+            part = processor(text=processor.video_token, videos=[frames], do_sample_frames=False,
+                             video_metadata=[VideoMetadata(total_num_frames=n, fps=1.0)], return_tensors="pt")
+            pooling = part["image_token_pooling"].long()
             # Pooling indices ride the embedding columns as INDEX_DIGITS base-256 digits; past
             # that the head would decode another frame's patch
             if int(pooling.max()) >= 256 ** INDEX_DIGITS:
                 raise ValueError(f"Molmo3: {len(frames)} frames is too many to ground; lower the "
                                  "frame count")
-            n = len(frames)
-            tokens = torch.tensor(video_embed_token_ids(n, config), dtype=torch.long)
+            tokens = torch.tensor(video_embed_token_ids(n, config, tokens_per_frame), dtype=torch.long)
             h, w = frames.shape[1:3]
-            lists["pixel_values_videos"].append(torch.from_numpy(part["pixels"]))
+            pixels = part["pixel_values"]
+            lists["pixel_values_videos"].append(_to_uint8(pixels))
             lists["video_token_pooling"].append(pooling)
-            lists["video_patch_pos_ids"].append(torch.from_numpy(part["patch_pos_ids"]).long())
+            lists["video_patch_pos_ids"].append(part["image_position_ids"].long())
             lists["video_timestamps"].append(torch.tensor(timestamps, dtype=torch.float32))
             lists["video_original_sizes"].append(torch.tensor([[int(w), int(h)]], dtype=torch.long))
             lists["video_num_crops"].append(torch.tensor([n]))
             lists["video_num_pooled_patches"].append(torch.tensor([len(pooling)]))
-            lists["video_num_patches"].append(torch.tensor([n * N_PATCHES]))
+            lists["video_num_patches"].append(torch.tensor([n * pixels.shape[1]]))
             lists["video_tokens"].append(tokens)
             lists["num_video_tokens"].append(torch.tensor([len(tokens)]))
         return {k: torch.cat(v) for k, v in lists.items()}
@@ -448,7 +504,7 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
         def image_replacement(item_idx: int):
             image = exif_transpose(mm_items.get_items("image", ImageProcessorItems).get(item_idx))
             size = image_size(image)
-            grid = image_layout(size.height, size.width, max_crops)["grid"]
+            grid = self.info.get_image_grid(size.width, size.height, max_crops)
             return PromptUpdateDetails.select_token_ids(image_token_ids(grid, config), embedded)
 
         def video_replacement(item_idx: int):
@@ -456,7 +512,7 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
             timestamps = self.info.video_timestamps(
                 metadata, hf_processor_mm_kwargs.get("do_sample_frames"))
             return PromptUpdateDetails.select_token_ids(
-                video_token_ids(timestamps, config, tokenizer), embedded)
+                video_token_ids(timestamps, config, tokenizer, self.info.get_tokens_per_frame()), embedded)
 
         return [
             PromptReplacement(modality="image", target=[vocab[IMAGE_PROMPT]],
@@ -464,3 +520,9 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
             PromptReplacement(modality="video", target=[vocab[VIDEO_PROMPT]],
                               replacement=video_replacement),
         ]
+
+
+def _to_uint8(pixel_values: torch.Tensor) -> torch.Tensor:
+    """The processor's normalized pixels back as the uint8 values they were made from, a quarter the
+    size to send to the engine; the model normalizes them again."""
+    return ((pixel_values + 1) * 127.5).round().clamp(0, 255).to(torch.uint8)

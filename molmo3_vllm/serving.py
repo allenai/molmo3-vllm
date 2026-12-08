@@ -4,7 +4,7 @@ in a request become the prompt text the model was trained on.
 
 Free of torch, vLLM and vllm-omni imports: everything here is string and dict shuffling, so it can
 be tested without a GPU or an engine. The hooks that call it live in `model.py`; the decoding
-itself is molmo3-hf's.
+itself is in `document.py`.
 """
 
 import json
@@ -12,7 +12,7 @@ import re
 
 #: `vllm_xargs: {"grounding": <mode>}`. Setting nothing returns the text with each grounding in
 #: extended tokens, and no `grounding` field.
-#: * `json_objects` -- `content` is the document molmo3-hf's `decode` returns: the text with each
+#: * `json_objects` -- `content` is the document `document.decode_text` builds: the text with each
 #:   grounding named `<points id="N">label</points>`, and the elements under `multi_modal`.
 #: * `grounding_tokens` -- `content` is the extended-token text, and the same elements ride as
 #:   `message.grounding`.
@@ -521,7 +521,7 @@ def place_input_points(messages, render_document) -> int:
     Returns how many texts were rewritten. Mutates in place, before anything tokenizes the request.
 
     `render_document(document, images_before)` renders one `{"text"?, "multi_modal"}` object the
-    way molmo3-hf's `render_document` does. `images_before` is how many images precede the text, so
+    way `document.render_document` does. `images_before` is how many images precede the text, so
     a point naming a later image is refused: its tokens would reach the model before the image.
     Assistant turns are skipped; an echoed `json_objects` document is `rewrite_echoed_groundings`'.
     """

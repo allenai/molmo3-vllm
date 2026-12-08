@@ -100,8 +100,8 @@ content = [{"type": "image_url", "image_url": {"url": image_url}},
            {"type": "text", "text": json.dumps({"multi_modal": [points]})}]
 ```
 
-The server converts the object into the model's grounding tokens with the HF processor, as
-described [here](https://huggingface.co/allenai/Molmo3-8B#grounding-input).
+The server converts the object into the model's grounding tokens, locating each point with the
+transformers processor.
 
 ### Multi-turn
 
@@ -141,9 +141,9 @@ alongside the tokens, which the grounding head needs.
 Supporting the pointing/segmentation heads in vLLM required a significant amount of hacking 
 so brace yourself if you look under the hood. Here is a high-level overview of the approach:
 
-1. **Preprocessing** Images and videos are preprocessed with the HF preprocessor's code, and vLLM inserts
-   their image tokens into the prompt as normal. Grounding elements sent as JSON in the prompt are converted by the HF
-   processor (`render_document`) into text and location ids. The location ids are then encoded as special tokens
+1. **Preprocessing** Images and videos are preprocessed with the transformers processor, and vLLM inserts
+   their image tokens into the prompt as normal. Grounding elements sent as JSON in the prompt are converted
+   (`document.render_document`, with the transformers processor's point locations) into text and location ids. The location ids are then encoded as special tokens
    (e.g., `<|PATCH_578|>` encodes patch location 578) so they can be retrieved later.
 2. **Image Embedding** `embed_multimodal` runs the vision encoder and connector, in Molmo3 this builds the
 image embeddings, image metadata (like the image size), and some additional image features that are needed for pointing/segmentation. 

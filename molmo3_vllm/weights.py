@@ -1,14 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
-"""molmo3-hf weight names, rewritten to the layout the vLLM model's mapper expects."""
+"""Checkpoint weight names, rewritten to the layout the vLLM model's mapper expects."""
 import re
 
 _BLOCK_RE = re.compile(r"^(model\.transformer\.blocks\.\d+\.)(att_proj|attn_out|q_norm|k_norm|ff_proj|ff_out)\.")
 
 
 def checkpoint_name(name: str) -> str:
-    """A molmo3-hf weight name in the layout `hf_to_vllm_mapper` maps from.
+    """A checkpoint weight name in the layout `hf_to_vllm_mapper` maps from.
 
-    molmo3-hf keeps the ViT at `model.vit.`, the connector at `model.connector.` and the decoder
+    The checkpoint keeps the ViT at `model.vit.`, the connector at `model.connector.` and the decoder
     block weights directly under the block; the mapper expects them under `model.vision_backbone.`
     and the block's `self_attn.` / `mlp.`.
     """

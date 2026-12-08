@@ -1,17 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The molmo3-hf config (copied in `molmo3_vllm.hf`), completed with the settings the vLLM model reads.
+"""The transformers Molmo3 config, completed with the settings the vLLM model reads.
 
-molmo3-hf supports one architecture and hard-codes its settings in the model, so its `config.json`
-leaves them out. The vLLM model reads them off the config, so `Molmo3VllmConfig` fills them in.
+transformers supports one Molmo3 architecture and hard-codes its settings in the model, so
+`config.json` leaves them out. The vLLM model reads them off the config, so `Molmo3VllmConfig`
+fills them in.
 """
-from molmo3_vllm.hf import Molmo3Config
+from transformers import Molmo3Config
 
 #: Extended grounding tokens minted after the 152064-row vocabulary, in id order. PATCH and
 #: CENTER_PATCH carry one extra slot for the end-of-points class.
 N_PATCH_TOKENS = 32768
 N_SUBPATCH_TOKENS = 9
 
-#: Settings the molmo3-hf model hard-codes, under the names the vLLM model reads them by
+#: Settings the transformers model hard-codes, under the names the vLLM model reads them by
 FIXED = dict(
     add_image_features=False,
     bi_directional_attn="continuous_image_tokens",
@@ -48,10 +49,10 @@ FIXED = dict(
 FIXED_VIT = dict(num_key_value_heads=16)
 FIXED_ADAPTER = dict(pooling_attention_mask=True, num_key_value_heads=16, positional_embeddings=9,
                      pooling_out_layer=False, post_norm=False, post_norm_eps=1e-6)
-FIXED_TEXT = dict(qkv_bias=False, use_qk_norm=True, qk_norm_type="qwen3", norm_after=False,
+FIXED_TEXT = dict(additional_vocab_size=128, qkv_bias=False, use_qk_norm=True, qk_norm_type="qwen3", norm_after=False,
                   rope_scaling_layers=None)
 
-#: Image and video preprocessing constants, as molmo3-hf's processor fixes them
+#: Image and video preprocessing constants, as transformers' processor fixes them
 IMAGE_POOLING = (2, 2)
 VIDEO_POOLING = (3, 3)
 
@@ -69,7 +70,9 @@ class Molmo3VllmConfig(Molmo3Config):
             for name, value in fixed.items():
                 if not hasattr(sub, name):
                     setattr(sub, name, value)
-        # The names the vLLM model reads, from the molmo3-hf config's
+        # The names the vLLM model reads, from the transformers config's
+        vit.grid_size = vit.image_size[0] // vit.patch_size
+        text.rope_theta = text.rope_parameters["rope_theta"]
         vit.image_default_input_size = tuple(vit.image_size)
         vit.image_patch_size = vit.patch_size
         vit.image_num_pos = vit.grid_size ** 2
@@ -81,6 +84,10 @@ class Molmo3VllmConfig(Molmo3Config):
         self.center_point_id = self.center_patch_id
         self.image_high_res_id = self.image_patch_id
         self.token_prediction_rotary_theta = self.pointer_rope_theta
+
+    @property
+    def vocab_size(self) -> int:
+        return self.text_config.vocab_size
 
     @property
     def vit_config(self):
@@ -170,6 +177,6 @@ def register_config() -> None:
     from transformers import AutoConfig
     from vllm.transformers_utils.config import _CONFIG_REGISTRY
     AutoConfig.register("molmo3", Molmo3VllmConfig, exist_ok=True)
-    # vLLM then uses this class even with --trust-remote-code, which would otherwise pick the
-    # checkpoint's own Molmo3Config
+    # vLLM then uses this class even with --trust-remote-code, which would otherwise pick a
+    # checkpoint's remote-code Molmo3Config
     _CONFIG_REGISTRY["molmo3"] = Molmo3VllmConfig

@@ -1,4 +1,4 @@
-"""molmo3-hf weight names map onto the layout the vLLM model loads."""
+"""Checkpoint weight names map onto the layout the vLLM model loads."""
 from pathlib import Path
 
 from molmo3_vllm.weights import checkpoint_name
@@ -6,7 +6,7 @@ from molmo3_vllm.weights import checkpoint_name
 DATA = Path(__file__).parent / "data"
 
 
-def test_every_molmo3_hf_weight_maps_to_a_name_the_model_loads():
+def test_every_checkpoint_weight_maps_to_a_name_the_model_loads():
     names = (DATA / "molmo3_hf_weight_names.txt").read_text().split()
     expected = (DATA / "mapped_weight_names.txt").read_text().split()
     assert len(names) == len(expected) == 733
