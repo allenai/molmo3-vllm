@@ -127,6 +127,7 @@ from molmo3_vllm.processing import (
     Molmo3DummyInputsBuilder,
     Molmo3MultiModalProcessor,
     Molmo3ProcessingInfo,
+    model_settings,
     processor_settings,
     request_max_crops,
 )
@@ -3069,7 +3070,7 @@ _VIDEO_LOADER_CONFIGURED: set = set()
 
 def _video_loader_defaults(model_config) -> dict:
     """The `media_io_kwargs["video"]` entries that select the `molmo3` loader for this checkpoint."""
-    settings = processor_settings(getattr(model_config, "model", ""))
+    settings = model_settings(model_config)
     return {"video_backend": "molmo3",
             VIDEO_LOADER_KEY: {"max_frames": settings["max_frames"], "max_fps": settings["max_fps"]}}
 
@@ -3154,7 +3155,8 @@ def _patch_chat_request() -> None:
         try:
             placed = await asyncio.to_thread(
                 place_input_points, messages,
-                _input_point_renderer(messages, model_path, request_max_crops(model_path, request)))
+                _input_point_renderer(messages, model_path, request_max_crops(
+                    getattr(self, "model_config", None) or model_path, request)))
             if placed:
                 print(f"[molmo3] grounding: placed {placed} given point object(s)", flush=True)
         except ValueError as problem:
@@ -3303,7 +3305,7 @@ def _patch_serving_chat_grounding() -> None:
         choices, *rest = result
         # Index-aligned: the original builds one choice per entry of `final_res.outputs`, in order.
         outputs = omni_outputs.request_output.outputs
-        max_crops = request_max_crops(self.model_config.model, request)
+        max_crops = request_max_crops(self.model_config, request)
         for choice, output in zip(choices, outputs):
             document = decode_request(
                 output, tokenizer, max_crops=max_crops,
@@ -3396,7 +3398,7 @@ def _patch_serving_chat_stream_grounding() -> None:
                 yield output
 
         bound.arguments["result_generator"] = tee()
-        max_crops = request_max_crops(self.model_config.model, request)
+        max_crops = request_max_crops(self.model_config, request)
         rewriters = (_ExtendedStreamRewriters(tokenizer, hf_config, mode, max_crops) if extended
                      else _StreamRewriters(tokenizer, hf_config, mode, max_crops))
 

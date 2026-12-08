@@ -62,14 +62,39 @@ def processor_settings(model_path: str, overrides: Mapping[str, object] | None =
     return settings
 
 
-def request_max_crops(model_path: str, request) -> int:
+def server_mm_processor_kwargs(model_config) -> dict:
+    """The deployment's `--mm-processor-kwargs` (`LLM(mm_processor_kwargs=...)`), or `{}`.
+
+    vLLM merges these under a request's own kwargs only inside `ctx.call_hf_processor` and
+    `ctx.get_hf_processor`, and `Molmo3MultiModalProcessor` takes neither path, so every place that
+    resolves the settings has to merge them itself.
+    """
+    mm_config = getattr(model_config, "multimodal_config", None)
+    kwargs = getattr(mm_config, "mm_processor_kwargs", None)
+    return dict(kwargs) if isinstance(kwargs, Mapping) else {}
+
+
+def model_settings(model, overrides: Mapping[str, object] | None = None) -> dict:
+    """`processor_settings` for a vLLM model config: the checkpoint's, then the deployment's
+    `--mm-processor-kwargs`, then a request's `overrides`. `model` may also be a checkpoint path,
+    which has no deployment settings."""
+    if isinstance(model, (str, os.PathLike)) or model is None:
+        return processor_settings(model, overrides)
+    merged = server_mm_processor_kwargs(model)
+    # A request that leaves a setting unset (None) keeps the deployment's
+    merged.update({k: v for k, v in (overrides or {}).items() if v is not None})
+    return processor_settings(getattr(model, "model", None), merged)
+
+
+def request_max_crops(model, request) -> int:
     """The `max_crops` a chat request's images are preprocessed with.
 
-    A request's `mm_processor_kwargs` reach `_call_hf_processor` as overrides, so anything that
-    places or decodes a point on the same images has to read them too.
+    `model` is the server's model config (or a checkpoint path). Its `--mm-processor-kwargs` and
+    the request's own `mm_processor_kwargs` reach `_call_hf_processor` as overrides, so anything
+    that places or decodes a point on the same images has to read them too.
     """
     overrides = getattr(request, "mm_processor_kwargs", None)
-    return processor_settings(model_path, overrides if isinstance(overrides, Mapping) else None)[
+    return model_settings(model, overrides if isinstance(overrides, Mapping) else None)[
         "max_crops"]
 
 
@@ -149,7 +174,7 @@ class Molmo3ProcessingInfo(BaseProcessingInfo):
         return {"image": None, "video": 1}
 
     def get_settings(self, **overrides) -> dict:
-        return processor_settings(self.ctx.model_config.model, overrides)
+        return model_settings(self.ctx.model_config, overrides)
 
     def get_hf_processor(self, **kwargs):
         from molmo3_vllm.hf import Molmo3Processor
