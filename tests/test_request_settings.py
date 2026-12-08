@@ -48,9 +48,10 @@ def test_request_max_crops(checkpoint):
     assert request_max_crops(checkpoint, None) == 6
 
 
-@pytest.mark.parametrize("value,expected", [(True, True), ("true", True), ("0", False), (False, False)])
+@pytest.mark.parametrize("value,expected", [(True, True), ("true", True), ("0", False), (False, False),
+                                            ("false", False)])
 def test_uint8_resize_setting(checkpoint, value, expected):
-    assert processor_settings(checkpoint)["uint8_resize"] is False
+    assert processor_settings(checkpoint)["uint8_resize"] is True
     assert processor_settings(checkpoint, {"uint8_resize": value})["uint8_resize"] is expected
 
 

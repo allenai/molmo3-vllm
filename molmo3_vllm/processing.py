@@ -38,8 +38,9 @@ VIDEO_PROMPT = "<|video|>"
 
 #: The settings a request may override, and the defaults when the checkpoint sets none.
 #: `uint8_resize` resizes images and frames with torchvision's uint8 kernel: several times faster
-#: on a CPU, but pixel values can differ by one level from how the model was trained.
-PROCESSOR_DEFAULTS = dict(max_crops=8, max_frames=128, max_fps=2.0, uint8_resize=False)
+#: on a CPU, but pixel values can differ by one level from the float32 resize the model was
+#: trained with; `false` gives that resize exactly.
+PROCESSOR_DEFAULTS = dict(max_crops=8, max_frames=128, max_fps=2.0, uint8_resize=True)
 
 
 @lru_cache(maxsize=8)

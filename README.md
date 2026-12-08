@@ -10,13 +10,13 @@ same pre-processing and document format.
 
 ```bash
 git clone git@github.com:allenai/molmo3-vllm.git && cd molmo3-vllm
-pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0
+pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0, transformers>=5.26
 pip install torchcodec      # for video
 ```
 
 Installing the package registers the model with vLLM through its plugin entry points.
-This repo is built to be used with the Molmo3 huggingface checkpoints and includes
-its own copy of the huggingface code so `--trust-remote-code` is not required.
+This repo is built to be used with the Molmo3 huggingface checkpoints and uses the Molmo3
+implementation in transformers, so `--trust-remote-code` is not required.
 
 ## Usage
 
@@ -31,6 +31,10 @@ vllm-omni serve allenai/Molmo3-4B --omni --served-model-name molmo3 \
 The server is `vllm-omni serve`, and `--omni` is required: without it the command falls back to
 plain vLLM, which cannot carry the grounding outputs. Add `--allowed-local-media-path <dir>` to
 send videos or images as `file://` URLs.
+
+Images and video frames are resized with torchvision's uint8 kernel, which is several times faster
+on a CPU than the float32 resize Molmo3 was trained with, but can change pixel values by one level.
+Add `--mm-processor-kwargs '{"uint8_resize": false}'` to preprocess exactly as in training.
 
 ### Grounding output
 

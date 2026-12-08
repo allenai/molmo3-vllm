@@ -209,6 +209,8 @@ def main():
     parser.add_argument("--hf_cache", help="JSON file of transformers' documents: read if it exists, "
                         "else written, so the two sides can run one at a time on a small GPU")
     parser.add_argument("--hf_only", action="store_true", help="only run transformers (needs --hf_cache)")
+    parser.add_argument("--float_resize", action="store_true",
+                        help="resize in float32 on the transformers side; serve with uint8_resize false")
     args = parser.parse_args()
     os.makedirs(args.cache_dir, exist_ok=True)
 
@@ -216,7 +218,7 @@ def main():
     if args.hf_cache and os.path.exists(args.hf_cache):
         with open(args.hf_cache) as f:
             hf_docs = json.load(f)
-    processor = load_processor(args.model)
+    processor = load_processor(args.model, uint8_resize=not args.float_resize)
     model = None
     video_path = None
     saved = {}
