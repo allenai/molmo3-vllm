@@ -36,8 +36,10 @@ logger = init_logger(__name__)
 IMAGE_PROMPT = "<|image|>"
 VIDEO_PROMPT = "<|video|>"
 
-#: The settings a request may override, and the defaults when the checkpoint sets none
-PROCESSOR_DEFAULTS = dict(max_crops=8, max_frames=128, max_fps=2.0)
+#: The settings a request may override, and the defaults when the checkpoint sets none.
+#: `uint8_resize` resizes images and frames with torchvision's uint8 kernel: several times faster
+#: on a CPU, but pixel values can differ by one level from how the model was trained.
+PROCESSOR_DEFAULTS = dict(max_crops=8, max_frames=128, max_fps=2.0, uint8_resize=False)
 
 
 @lru_cache(maxsize=8)
@@ -56,12 +58,22 @@ def _processor_config(model_path: str) -> dict:
 
 
 def processor_settings(model_path: str, overrides: Mapping[str, object] | None = None) -> dict:
-    """`max_crops`, `max_frames` and `max_fps` for a request: the checkpoint's, then any overrides."""
+    """The `PROCESSOR_DEFAULTS` settings for a request: the checkpoint's, then any overrides."""
     settings = {**PROCESSOR_DEFAULTS, **_processor_config(model_path)}
     for key in PROCESSOR_DEFAULTS:
         if overrides and overrides.get(key) is not None:
-            settings[key] = type(PROCESSOR_DEFAULTS[key])(overrides[key])
+            settings[key] = _setting(key, overrides[key])
     return settings
+
+
+def _setting(key: str, value):
+    if isinstance(PROCESSOR_DEFAULTS[key], bool):
+        if isinstance(value, str):
+            if value.lower() not in ("true", "false", "1", "0"):
+                raise ValueError(f"{key} must be true or false, got {value!r}")
+            return value.lower() in ("true", "1")
+        return bool(value)
+    return type(PROCESSOR_DEFAULTS[key])(value)
 
 
 def server_mm_processor_kwargs(model_config) -> dict:
@@ -224,7 +236,8 @@ class Molmo3ProcessingInfo(BaseProcessingInfo):
         return model_settings(self.ctx.model_config, overrides)
 
     def get_hf_processor(self, **kwargs):
-        return load_processor(self.ctx.model_config.model)
+        return load_processor(self.ctx.model_config.model,
+                              uint8_resize=self.get_settings(**kwargs)["uint8_resize"])
 
     def get_image_grid(self, width: int, height: int, max_crops: int) -> list:
         """`[low_res_h, low_res_w, h, w]` in pooled tokens, for an image of that size."""
@@ -382,14 +395,14 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
         out = {"input_ids": torch.tensor([input_ids], dtype=torch.long)}
         settings = self.info.get_settings(**mm_kwargs)
         if mm_data.get("images"):
-            out.update(self._process_images(mm_data["images"], settings["max_crops"]))
+            out.update(self._process_images(mm_data["images"], settings["max_crops"], mm_kwargs))
         if mm_data.get("videos"):
             out.update(self._process_videos(mm_data["videos"], mm_kwargs))
         return BatchFeature(out)
 
-    def _process_images(self, images, max_crops: int) -> dict:
+    def _process_images(self, images, max_crops: int, mm_kwargs) -> dict:
         config = self.info.get_hf_config()
-        processor = self.info.get_hf_processor()
+        processor = self.info.get_hf_processor(**mm_kwargs)
         images = [exif_transpose(image) for image in images]
         sizes = [list(image_size(image)) for image in images]
         # Together, so the patch `t` continues across a prompt's images
@@ -415,7 +428,7 @@ class Molmo3MultiModalProcessor(BaseMultiModalProcessor[Molmo3ProcessingInfo]):
         from transformers.video_utils import VideoMetadata
 
         config = self.info.get_hf_config()
-        processor = self.info.get_hf_processor()
+        processor = self.info.get_hf_processor(**mm_kwargs)
         tokens_per_frame = self.info.get_tokens_per_frame()
         keys = ("pixel_values_videos", "video_token_pooling", "video_patch_pos_ids",
                 "video_timestamps", "video_original_sizes", "video_num_crops",

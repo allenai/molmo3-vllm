@@ -48,6 +48,12 @@ def test_request_max_crops(checkpoint):
     assert request_max_crops(checkpoint, None) == 6
 
 
+@pytest.mark.parametrize("value,expected", [(True, True), ("true", True), ("0", False), (False, False)])
+def test_uint8_resize_setting(checkpoint, value, expected):
+    assert processor_settings(checkpoint)["uint8_resize"] is False
+    assert processor_settings(checkpoint, {"uint8_resize": value})["uint8_resize"] is expected
+
+
 def test_input_point_lands_where_it_was_given(checkpoint):
     request = SimpleNamespace(mm_processor_kwargs={"max_crops": 2})
     processor = load_processor(checkpoint)
@@ -90,7 +96,9 @@ def test_server_mm_processor_kwargs_reach_preprocessing(checkpoint):
 
     info = object.__new__(Molmo3ProcessingInfo)
     info.ctx = SimpleNamespace(model_config=_model_config(checkpoint, max_crops=2, max_frames=16))
-    assert info.get_settings() == {"max_crops": 2, "max_frames": 16, "max_fps": 2.0}
+    settings = info.get_settings()
+    assert {k: settings[k] for k in ("max_crops", "max_frames", "max_fps")} == {
+        "max_crops": 2, "max_frames": 16, "max_fps": 2.0}
     # A request's own kwargs still win, and one it leaves unset keeps the deployment's
     assert info.get_settings(max_crops=4)["max_crops"] == 4
     assert info.get_settings(max_crops=None)["max_crops"] == 2

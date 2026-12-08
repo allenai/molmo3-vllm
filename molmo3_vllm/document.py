@@ -52,10 +52,50 @@ TAG_NAMES = {"points": "points", "points_3d": "points3d", "points_normal": "poin
 
 
 @lru_cache(maxsize=4)
-def load_processor(path: str):
-    """transformers' `Molmo3Processor` for a checkpoint."""
+def load_processor(path: str, uint8_resize: bool = False):
+    """transformers' `Molmo3Processor` for a checkpoint; with `uint8_resize`, its image and video
+    processors resize uint8 images with torchvision's uint8 kernel (see `_patch_uint8_resize`)."""
     from transformers import AutoProcessor
-    return AutoProcessor.from_pretrained(path)
+    processor = AutoProcessor.from_pretrained(path)
+    if uint8_resize:
+        _patch_uint8_resize()
+        processor.image_processor.uint8_resize = True
+        processor.video_processor.uint8_resize = True
+    return processor
+
+
+@lru_cache(maxsize=1)
+def _patch_uint8_resize() -> None:
+    """Give transformers' Molmo2 image and Molmo3 video processors the `uint8_resize` setting of
+    transformers' main branch, for releases without it.
+
+    They resize a uint8 image as `image.float()`, as Molmo3 was trained, which is several times
+    slower on a CPU than torchvision's uint8 kernel; with `uint8_resize` set on the processor, they
+    use that kernel instead, and pixel values can differ by one level. Every other processor runs
+    the original code.
+    """
+    from transformers.image_utils import SizeDict
+    from transformers.models.molmo2 import image_processing_molmo2
+    from transformers.models.molmo3 import video_processing_molmo3
+
+    if "uint8_resize" in getattr(image_processing_molmo2.Molmo2ImageProcessorKwargs, "__annotations__", {}):
+        return   # this release has it, and reads it off the processor
+
+    def patched(original):
+        def resize_and_normalize_image(backend, image, output_size, resample, do_rescale, rescale_factor,
+                                       do_normalize, image_mean, image_std):
+            if image.dtype.is_floating_point or not getattr(backend, "uint8_resize", False):
+                return original(backend, image, output_size, resample, do_rescale=do_rescale,
+                                rescale_factor=rescale_factor, do_normalize=do_normalize, image_mean=image_mean,
+                                image_std=image_std)
+            resized = backend.resize(image, size=SizeDict(height=output_size[0], width=output_size[1]),
+                                     resample=resample, antialias=False)
+            return backend.rescale_and_normalize(resized, do_rescale, rescale_factor, do_normalize, image_mean,
+                                                 image_std)
+        return resize_and_normalize_image
+
+    for module in (image_processing_molmo2, video_processing_molmo3):
+        module.resize_and_normalize_image = patched(module.resize_and_normalize_image)
 
 
 @dataclass
