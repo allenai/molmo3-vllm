@@ -8,11 +8,18 @@ same pre-processing and document format.
 
 ## Install
 
+Molmo3 is in transformers 5.26 or later, which unfortunately creates a version conflict with
+vllm-omni through its `diffusers` dependency. As a work-around until vllm-omni gets updated, install
+the package first and then install transformers:
+
 ```bash
 git clone git@github.com:allenai/molmo3-vllm.git && cd molmo3-vllm
-pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0, transformers>=5.26
-pip install torchcodec      # for video
+pip install -e .                    # vllm==0.26.0, vllm-omni==0.26.0
+pip install "transformers>=5.26"
+pip install torchcodec              # for video
 ```
+
+The second step reports a conflict with `diffusers`, which can be ignored since Molmo3 does not use it.
 
 Installing the package registers the model with vLLM through its plugin entry points.
 This repo is built to be used with the Molmo3 huggingface checkpoints and uses the Molmo3
