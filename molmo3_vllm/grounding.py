@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Molmo3's pointing/segmentation head, for the vllm-omni port.
 
-Mirrors molmo3-hf's grounding head (`molmo3_hf/modeling_molmo3.py`), which follows the native
-training code. The parameters live here as one module so the weight mapper can rewrite
+Mirrors transformers' grounding head (`transformers/models/molmo3/modeling_molmo3.py`), which
+follows the native training code. The parameters live here as one module so the weight mapper can rewrite
 the checkpoint's flat `model.<name>.*` keys to `grounding.<name>.*`.
 
 The state is **per request**, so every `[batch, ...]` tensor in the HF version loses its leading
@@ -273,32 +273,9 @@ def extended_completion_text(completion, tokenizer, config) -> str | None:
     return tokenizer.decode(rewritten, skip_special_tokens=True)
 
 
-def media_from_crops(crops, max_crops: int) -> tuple:
-    """`(images, video)` for molmo3-hf's `decode_text`: each image's `(width, height)`, or the
-    video's frame size and times.
-
-    Checks each image's layout against the pooled tokens the payload reports, so a request served
-    with another `max_crops` fails here instead of decoding its points onto the wrong patches.
-    """
-    from molmo3_vllm.hf.processing_molmo3 import image_layout
-
-    if "timestamps" in crops[0]:
-        return None, {"size": tuple(crops[0]["image_size"]), "timestamps": crops[0]["timestamps"]}
-    images = []
-    for index, crop in enumerate(crops):
-        width, height = crop["image_size"]
-        n_tokens = len(image_layout(height, width, max_crops)["token_pooling"])
-        if n_tokens != len(crop["token_pooling"]):
-            raise ValueError(
-                f"grounding: image {index} has {len(crop['token_pooling'])} pooled tokens, but "
-                f"max_crops={max_crops} gives {n_tokens}; it was processed with other settings")
-        images.append((width, height))
-    return images, None
-
-
 def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = False,
                    mask_threshold: float = 0.5) -> dict:
-    """One completion's grounding as molmo3-hf's document, from the payload alone.
+    """One completion's grounding as a document, from the payload alone.
 
     `{"text", "multi_modal", "type"}`: `text` names each grounding `<points id="N">label</points>`,
     and each element has pixel and normalized coordinates (masks as COCO RLE) and its `text`, the
@@ -308,8 +285,8 @@ def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = F
     parser needs the close to know which points the tag owns, so it could not be decoded anyway.
     """
     import numpy as np
-    from molmo3_vllm.hf import Molmo3Grounding, Molmo3Processor
 
+    from molmo3_vllm.document import decode_text, layout_from_crops, load_processor
     from molmo3_vllm.serving import strip_unclosed_tag
 
     token_ids = completion_token_ids(completion, tokenizer)
@@ -333,11 +310,10 @@ def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = F
         # No image, or an image the model never grounded against: the text stands on its own.
         return dict(text=text, multi_modal=[], type="text")
 
-    images, video = media_from_crops(crops, max_crops)
-    grounding = Molmo3Grounding(point_ids=triples, mask_anchors=anchors, mask_scores=masks,
-                                no_point=float(no_points[0]) if no_points else None)
-    return Molmo3Processor(tokenizer, max_crops=max_crops).decode_text(
-        text, grounding, images=images, video=video, mask_threshold=mask_threshold)
+    processor = load_processor(tokenizer.name_or_path)
+    layout = layout_from_crops(processor, crops, max_crops)
+    return decode_text(processor, text, layout, point_ids=triples, mask_anchors=anchors, mask_scores=masks,
+                       no_point=float(no_points[0]) if no_points else None, mask_threshold=mask_threshold)
 
 
 @dataclass
@@ -441,7 +417,7 @@ class GroundingState:
     """The last <|POINT_PATCH|> or <|CENTER_PATCH|> fed, for the repeated-center rule."""
     first_no_point: float | None = None
     """End-of-points probability at the answer's first <|POINT_PATCH|>; 1 minus it is the
-    first element's `confidence`, as in native and molmo3-hf."""
+    first element's `confidence`, as in native and transformers."""
     max_image_pos_id: int = 1
 
     # Accumulation across prefill chunks. A request's images need not all arrive in one forward:
@@ -1153,7 +1129,7 @@ class Molmo3GroundingHead(nn.Module):
             patch_logits = head_out["patch_logits"]
             n_patches = patch_logits.shape[-1] - 1
             if cur_token == cfg.point_patch_id and state.first_no_point is None:
-                # Before the bias below, as molmo3-hf reads it
+                # Before the bias below, as transformers reads it
                 state.first_no_point = float(torch.softmax(patch_logits.float(), -1)[-1])
                 record["no_point"] = state.first_no_point
 

@@ -12,7 +12,7 @@ requires-python = ">=3.10"
 dependencies = [
     "vllm==0.26.0",
     "vllm-omni==0.26.0",
-    "transformers>=5.5.3",
+    "transformers>=5.26",
     "einops",
     "numpy",
     "pillow",
@@ -31,4 +31,4 @@ molmo3 = "molmo3_vllm.plugin:register"
 molmo3 = "molmo3_vllm.plugin:register"
 
 [tool.setuptools]
-packages = ["molmo3_vllm", "molmo3_vllm.hf"]
+packages = ["molmo3_vllm"]

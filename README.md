@@ -10,13 +10,13 @@ same pre-processing and document format.
 
 ```bash
 git clone git@github.com:allenai/molmo3-vllm.git && cd molmo3-vllm
-pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0
+pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0, transformers>=5.26
 pip install torchcodec      # for video
 ```
 
 Installing the package registers the model with vLLM through its plugin entry points.
-This repo is built to be used with the Molmo3 huggingface checkpoints and includes
-its own copy of the huggingface code so `--trust-remote-code` is not required.
+This repo is built to be used with the Molmo3 huggingface checkpoints and uses the Molmo3
+implementation in transformers, so `--trust-remote-code` is not required.
 
 ## Usage
 
@@ -31,6 +31,10 @@ vllm-omni serve allenai/Molmo3-4B --omni --served-model-name molmo3 \
 The server is `vllm-omni serve`, and `--omni` is required: without it the command falls back to
 plain vLLM, which cannot carry the grounding outputs. Add `--allowed-local-media-path <dir>` to
 send videos or images as `file://` URLs.
+
+Images and video frames are resized with torchvision's uint8 kernel, which is several times faster
+on a CPU than the float32 resize Molmo3 was trained with, but can change pixel values by one level.
+Add `--mm-processor-kwargs '{"uint8_resize": false}'` to preprocess exactly as in training.
 
 ### Grounding output
 
@@ -100,8 +104,8 @@ content = [{"type": "image_url", "image_url": {"url": image_url}},
            {"type": "text", "text": json.dumps({"multi_modal": [points]})}]
 ```
 
-The server converts the object into the model's grounding tokens with the HF processor, as
-described [here](https://huggingface.co/allenai/Molmo3-8B#grounding-input).
+The server converts the object into the model's grounding tokens, locating each point with the
+transformers processor.
 
 ### Multi-turn
 
@@ -141,9 +145,9 @@ alongside the tokens, which the grounding head needs.
 Supporting the pointing/segmentation heads in vLLM required a significant amount of hacking 
 so brace yourself if you look under the hood. Here is a high-level overview of the approach:
 
-1. **Preprocessing** Images and videos are preprocessed with the HF preprocessor's code, and vLLM inserts
-   their image tokens into the prompt as normal. Grounding elements sent as JSON in the prompt are converted by the HF
-   processor (`render_document`) into text and location ids. The location ids are then encoded as special tokens
+1. **Preprocessing** Images and videos are preprocessed with the transformers processor, and vLLM inserts
+   their image tokens into the prompt as normal. Grounding elements sent as JSON in the prompt are converted
+   (`document.render_document`, with the transformers processor's point locations) into text and location ids. The location ids are then encoded as special tokens
    (e.g., `<|PATCH_578|>` encodes patch location 578) so they can be retrieved later.
 2. **Image Embedding** `embed_multimodal` runs the vision encoder and connector, in Molmo3 this builds the
 image embeddings, image metadata (like the image size), and some additional image features that are needed for pointing/segmentation. 

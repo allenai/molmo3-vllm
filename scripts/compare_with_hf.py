@@ -1,7 +1,9 @@
-"""Compare a running molmo3-vllm server against molmo3-hf on the same prompts, greedy.
+"""Compare a running molmo3-vllm server against transformers' Molmo3 on the same prompts, greedy.
 
-    vllm-omni serve /path/to/molmo3-hf-model --omni --gpu-memory-utilization 0.5 ...
-    python scripts/compare_with_hf.py /path/to/molmo3-hf-model --url http://127.0.0.1:8000
+    vllm-omni serve allenai/Molmo3-4B --omni --gpu-memory-utilization 0.5 ...
+    python scripts/compare_with_hf.py allenai/Molmo3-4B --url http://127.0.0.1:8000
+
+transformers' answers are turned into documents with `molmo3_vllm.document`, as the server's are.
 
 Both sides run bf16 (or both fp32) with different kernels, so long answers can drift apart on near-tied tokens;
 the report gives where the text first differs and, when it matches, how far the elements are apart.
@@ -18,8 +20,11 @@ import numpy as np
 import torch
 from PIL import Image
 
-from molmo3_vllm.hf import Molmo3Processor, rle_to_mask
-from molmo3_vllm.hf.modeling_molmo3 import Molmo3ForConditionalGeneration
+from transformers import AutoModelForImageTextToText
+from transformers.video_utils import VideoMetadata
+
+from molmo3_vllm.document import decode_text, image_layout, load_processor, rle_to_mask, video_layout
+from molmo3_vllm.processing import load_video
 
 IMAGE_URL = "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.19.3/skimage/data/{}"
 IMAGES = {"astronaut": "astronaut.png", "cat": "chelsea.png", "coffee": "coffee.png",
@@ -74,27 +79,41 @@ def data_uri(image):
 
 def run_hf(model, processor, images, video, turns, max_tokens):
     """Each turn's decoded document, the model's previous answers carried as assistant turns."""
-    messages, docs = [], []
+    if video is not None:
+        size = video["frames"].shape[2], video["frames"].shape[1]
+        layout = video_layout(processor, size, video["timestamps"])
+        # At fps 1, a frame's index is its time
+        metadata = VideoMetadata(total_num_frames=len(video["timestamps"]), fps=1.0,
+                                 frames_indices=[float(t) for t in video["timestamps"]])
+        media = dict(videos=[video["frames"]], video_metadata=[metadata], do_sample_frames=False)
+    else:
+        layout = image_layout(processor, [im.size for im in images], processor.image_processor.max_crops)
+        media = dict(images=images)
+    messages, grounding, docs = [], [], []
     for turn in turns:
         items = [{"type": "image"} for _ in images or []] if not messages else []
         if video is not None and not messages:
             items = [{"type": "video"}]
-        grounding = None
         for part in ([turn] if isinstance(turn, str) else turn):
-            if isinstance(part, str):
-                items.append({"type": "text", "text": part})
-            else:
-                tag, grounding = processor.encode_document(part, images=images)
-                items.append({"type": "text", "text": tag})
-        messages.append({"role": "user", "content": items, "grounding": grounding})
-        inputs = processor.apply_chat_template(
-            messages, images=images, videos=None if video is None else [video], tokenize=True).to("cuda")
+            items.append({"type": "text", "text": part} if isinstance(part, str) else part)
+            if not isinstance(part, str):
+                grounding.append(part)
+        messages.append({"role": "user", "content": items})
+        prompt = processor.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+        inputs = processor(text=[prompt], grounding=[list(grounding)], return_tensors="pt", **media).to("cuda")
         with torch.inference_mode():
             out = model.generate(**inputs, max_new_tokens=max_tokens, do_sample=False,
                                  return_dict_in_generate=True)
         ids = out.sequences[0, inputs["input_ids"].shape[1]:]
-        docs.append(processor.decode(ids, out.grounding[0], images=images, video=video))
-        messages.append(processor.answer_message(ids, out.grounding[0]))
+        answer = processor.parse_response(ids, prefix=inputs["input_ids"][0], grounding=out.grounding[0])
+        g = out.grounding[0]
+        docs.append(decode_text(
+            processor, answer["content"], layout, point_ids=[t.tolist() for t in g.point_indices],
+            mask_anchors=[int(a) for a in g.mask_indices or []], mask_scores=list(g.mask_scores or []),
+            no_point=None if g.grounding_end_prob is None else float(g.grounding_end_prob)))
+        messages.append({"role": "assistant", "content": answer["content"]})
+        if answer.get("grounding"):
+            grounding.append(answer["grounding"])
     return docs
 
 
@@ -180,16 +199,18 @@ def compare(hf, vl):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("model", help="the molmo3-hf checkpoint the server is serving")
+    parser.add_argument("model", help="the checkpoint the server is serving")
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--cases", nargs="+", default=list(CASES), choices=list(CASES))
     parser.add_argument("--cache_dir", default="molmo3_compare")
     parser.add_argument("--save", help="write both sides' documents to this JSON file")
     parser.add_argument("--dtype", default="bfloat16", choices=["bfloat16", "float32"],
-                        help="molmo3-hf's dtype; serve with the same --dtype")
-    parser.add_argument("--hf_cache", help="JSON file of molmo3-hf's documents: read if it exists, "
+                        help="transformers' dtype; serve with the same --dtype")
+    parser.add_argument("--hf_cache", help="JSON file of transformers' documents: read if it exists, "
                         "else written, so the two sides can run one at a time on a small GPU")
-    parser.add_argument("--hf_only", action="store_true", help="only run molmo3-hf (needs --hf_cache)")
+    parser.add_argument("--hf_only", action="store_true", help="only run transformers (needs --hf_cache)")
+    parser.add_argument("--float_resize", action="store_true",
+                        help="resize in float32 on the transformers side; serve with uint8_resize false")
     args = parser.parse_args()
     os.makedirs(args.cache_dir, exist_ok=True)
 
@@ -197,7 +218,7 @@ def main():
     if args.hf_cache and os.path.exists(args.hf_cache):
         with open(args.hf_cache) as f:
             hf_docs = json.load(f)
-    processor = Molmo3Processor.from_pretrained(args.model)
+    processor = load_processor(args.model, uint8_resize=not args.float_resize)
     model = None
     video_path = None
     saved = {}
@@ -208,12 +229,12 @@ def main():
             if video_path is None:
                 video_path = pan_video(load_image("rocket", args.cache_dir),
                                        os.path.abspath(os.path.join(args.cache_dir, "pan.mp4")))
-            video = processor.load_video(video_path)
+            video = load_video(video_path)
         else:
             images = [load_image(n, args.cache_dir) for n in image_names]
         if name not in hf_docs:
             if model is None:
-                model = Molmo3ForConditionalGeneration.from_pretrained(
+                model = AutoModelForImageTextToText.from_pretrained(
                     args.model, dtype=getattr(torch, args.dtype)).cuda().eval()
             hf_docs[name] = run_hf(model, processor, images, video, turns, max_tokens)
         if args.hf_only:

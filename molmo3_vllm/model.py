@@ -91,7 +91,6 @@ from molmo3_vllm.grounding import (
     crop_metadata_from_payload,
     decode_request,
     extended_completion_text,
-    media_from_crops,
     pack_crop_metadata,
     FeedbackSource,
     GroundingImageInputs,
@@ -148,7 +147,7 @@ logger = init_logger(__name__)
 
 # Special tokens. These should be present in any tokenizer we use
 # because the preprocessor relies on them.
-from molmo3_vllm.hf.processing_molmo3 import GRID, IMAGE_PROMPT, VIDEO_PROMPT
+from molmo3_vllm.processing import IMAGE_PROMPT, VIDEO_PROMPT
 
 # Where each request's grounding state lives. The runner hands the model that request's own
 # `model_intermediate_buffer` entry every step -- the same dict object each time -- and pops it
@@ -1004,7 +1003,7 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
         batch_size, num_image = images.shape[:2]
         images = images.to(device=self.device)
         if images.dtype == torch.uint8:
-            images = images.float() / 255.0 * 2 - 1   # SigLIP normalization, as molmo3-hf
+            images = images.float() / 255.0 * 2 - 1   # SigLIP normalization, as transformers' processor
         images = images.to(dtype=self.dtype)
         image_features = self.encode_image(images)
 
@@ -1039,7 +1038,7 @@ class Molmo3VisionBackbone(nn.Module, SupportsQuant):
 
         # Grounding: the head's sub-patch and location keys are projections of the ViT features as
         # they are *here* -- after the validity mask, before the positional embedding and before the
-        # connector. Matches the native ImageCache.vit_features and molmo3-hf.
+        # connector. Matches the native ImageCache.vit_features and transformers.
         vit_features = to_pool
 
         to_pool = to_pool.reshape([-1, token_pooling.shape[-1], dim])
@@ -1371,7 +1370,7 @@ class Molmo3TextModel(nn.Module, SupportsQuant):
             kwargs[field.name] = getattr(hf_text_config, field.name)
         text_config = TextConfig(**kwargs)
 
-        # molmo3-hf's `vocab_size` already counts the additional rows
+        # The config's `vocab_size` already counts the additional rows
         self.embedding_size = text_config.vocab_size
         self.embed_tokens = VocabParallelEmbedding(
             self.embedding_size,
@@ -1693,7 +1692,7 @@ class Molmo3ForConditionalGeneration(
         # sub-patch count, and image rows are padded to it after the connector.
         pooling_size, video_pooling = IMAGE_POOLING, VIDEO_POOLING
         self.image_pool_size = pooling_size[0] * pooling_size[1]
-        self.video_vit_grid = (GRID, GRID)
+        self.video_vit_grid = (config.vision_config.grid_size, config.vision_config.grid_size)
         self.grounding = Molmo3GroundingHead(
             config, hf_text_config.layer_norm_eps, pooling_size=pooling_size)
 
@@ -3003,25 +3002,26 @@ def _extended_text_or_none(output, tokenizer, config):
 
 
 def _input_point_renderer(messages, model_path, max_crops: int | None = None):
-    """`render_document(document, images_before)` for `place_input_points`: molmo3-hf's, against
-    every image in `messages`, sized from its URL the first time a point needs it. `max_crops` is
-    the one the request's images are preprocessed with (`request_max_crops`)."""
-    from molmo3_vllm.hf import Molmo3Processor
+    """`render_document(document, images_before)` for `place_input_points`, against every image in
+    `messages`, sized from its URL the first time a point needs it. `max_crops` is the one the
+    request's images are preprocessed with (`request_max_crops`)."""
+    from molmo3_vllm.document import image_layout, load_processor, render_document
 
     if max_crops is None:
         max_crops = processor_settings(model_path)["max_crops"]
-    processor = Molmo3Processor(None, max_crops=max_crops)
-    sizes = None
+    processor = load_processor(model_path)
+    layout = None
 
     def render(document, images_before):
-        nonlocal sizes
-        if sizes is None:
+        nonlocal layout
+        if layout is None:
             sizes = []
             for index, url in enumerate(image_urls(messages)):
                 if not isinstance(url, str) or not url:
                     raise ValueError(f"image {index} has no URL, so a point cannot be placed on it")
                 sizes.append(image_size_from_url(url))
-        return processor.render_document(document, images=sizes, seen_images=images_before)
+            layout = image_layout(processor, sizes, max_crops) if sizes else None
+        return render_document(processor, document, layout, seen_images=images_before)
 
     return render
 
@@ -3031,7 +3031,7 @@ VIDEO_LOADER_KEY = "molmo3_video"
 
 
 def _register_video_loader() -> None:
-    """Register a vLLM video loader that samples frames as molmo3-hf's `load_video` does.
+    """Register a vLLM video loader that samples frames as `processing.load_video` does.
 
     vLLM's generic loaders decode a fixed number of frames. Molmo3 samples by time instead (up to
     `max_frames`, capped at `max_fps`), and the prompt prints those times, so anything else gives a
@@ -3049,7 +3049,7 @@ def _register_video_loader() -> None:
         def load_bytes(cls, data: bytes, num_frames: int = -1, **kwargs):
             import tempfile
 
-            from molmo3_vllm.hf import load_video
+            from molmo3_vllm.processing import load_video
 
             settings = kwargs.pop(VIDEO_LOADER_KEY, None) or {}
             with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
@@ -3614,7 +3614,9 @@ class _ChoiceStream:
         if self.media is None:
             crops = crop_metadata_from_payload(payload)
             if crops is not None:
-                self.media = media_from_crops(crops, self.max_crops)
+                from molmo3_vllm.document import layout_from_crops, load_processor
+                self.processor = load_processor(self.tokenizer.name_or_path)
+                self.media = layout_from_crops(self.processor, crops, self.max_crops)
         rows = {}
         for key in ("point_triples", "mask_scores", "mask_anchors"):
             available = _payload_rows(payload, key)
@@ -3623,23 +3625,21 @@ class _ChoiceStream:
         return self.collapser.feed(delta, rows)
 
     def _parse_span(self, span: str, rows: dict) -> tuple:
-        """One candidate tag, decoded: a lone placeholder and its element iff it decoded cleanly."""
-        from molmo3_vllm.hf import Molmo3Grounding, Molmo3Processor
+        """One candidate tag, decoded: a lone placeholder and its element iff it decoded cleanly, and
+        otherwise the span as the document's text has it, without standard grounding tokens."""
+        from molmo3_vllm.document import decode_text
 
         if self.media is None:
             return span, []   # no image, or one the model never grounded against
-        grounding = Molmo3Grounding(
-            point_ids=[tuple(int(v) for v in np.asarray(t)[:3])
-                       for t in rows.get("point_triples", ())],
+        document = decode_text(
+            self.processor, span, self.media,
+            point_ids=[tuple(int(v) for v in np.asarray(t)[:3]) for t in rows.get("point_triples", ())],
             mask_anchors=[int(a) for a in rows.get("mask_anchors", ())],
             mask_scores=list(rows.get("mask_scores", ())))
-        images, video = self.media
-        document = Molmo3Processor(self.tokenizer, max_crops=self.max_crops).decode_text(
-            span, grounding, images=images, video=video)
         elements = document["multi_modal"]
         if len(elements) == 1 and GROUNDING_MARKER_RE.fullmatch(document["text"]):
             return PLACEHOLDER, elements
-        return span, []
+        return (span if elements else document["text"]), []
 
 
 def _common(a: str, b: str) -> int:
