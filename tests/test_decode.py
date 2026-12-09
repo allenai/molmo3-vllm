@@ -160,3 +160,32 @@ def test_a_found_none_answer_can_be_sent_back(processor, tag, kind):
     assert rewrite_echoed_groundings(messages) == 1
     assert "_32768|>" in messages[0]["content"]
     assert validate_extended_text(messages[0]["content"]) is None
+
+
+# Malformed tags the 8B wrote after a 3D-box turn: a `<points>` tag holding box tokens
+MALFORMED = [
+    ('<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|><|CENTER_PATCH|><|POINT_PATCH|>'
+     '<|POINT_LOC|><|POINT_LOC|>-0.033 0.23 0.05 0.23 0.99 0.13 -0.02 -0.03 0.37 0.93 <|POINT_PATCH|>">'
+     'where</points>', 3),
+    ('<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|><|CENTER_PATCH|><|POINT_PATCH|>'
+     '<|POINT_LOC|><|POINT_LOC|>"><|POINT_PATCH|>">where></points>', 3),
+    ('<points coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|><|CENTER_PATCH|><|POINT_SUBPATCH|>'
+     '<|POINT_LOC|>-0.089 0.20 0.04 0.20 0.99 0.15 -0.03 -0.03 0.38 0.92 <|POINT_PATCH|>">where</points>', 2),
+    ('<bboxes coords="<|POINT_PATCH|><|POINT_SUBPATCH|><|POINT_LOC|>1<|POINT_PATCH|>">cup</bboxes>', 1),
+]
+
+
+@pytest.mark.parametrize("tag,n_points", MALFORMED)
+def test_a_malformed_tag_never_returns_a_standard_token(processor, tag, n_points):
+    """A document is sent back in later turns, where a standard grounding token is refused, so a
+    tag that does not decode cleanly is left as its label."""
+    from molmo3_vllm.serving import rewrite_echoed_groundings, validate_extended_text
+
+    triples = [(100 + i, 0, 5) for i in range(n_points)]
+    output, tokenizer = completion(f"Here: {tag}", triples, [image_crop(processor, 640, 480)])
+    document = decode_request(output, tokenizer, max_crops=8)
+    assert not re.search(r"<\|(POINT_PATCH|POINT_SUBPATCH|POINT_LOC|SEG_MASK|CENTER_PATCH)\|>",
+                         json.dumps(document))
+    messages = [{"role": "assistant", "content": json.dumps(document)}]
+    rewrite_echoed_groundings(messages)
+    assert validate_extended_text(messages[0]["content"]) is None

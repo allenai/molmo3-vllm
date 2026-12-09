@@ -202,45 +202,51 @@ def decode_text(processor, text: str, layout: Layout | None, point_ids=(), mask_
     `mask_scores` its masks', and `no_point` the end-of-points probability at its first patch choice.
     A 3D box's center is lifted into camera coordinates with `intrinsics` (a 3x3 `K` or an
     `(hfov, vfov)` pair in degrees, for all images or one per image), or else with the `<camera>`
-    the model predicted for its image. A tag that decodes to nothing is left in the text.
+    the model predicted for its image.
+
+    The document never holds a standard grounding token (`<|POINT_PATCH|>`, ...): a client sends it
+    back in later turns, and those tokens cannot be replayed. So a tag that does not decode to an
+    element whose `text` is all extended tokens -- a malformed or unsupported tag, or one with no
+    image to ground in -- is replaced by its label.
     """
     fovs = camera_fovs(text)
     camera = [] if not any(fovs) else [dict(type="camera_intrinsics", label=None, coordinates=[
         dict(mm_ix=i, hfov=fov[0], vfov=fov[1]) for i, fov in enumerate(fovs) if fov is not None])]
-    if layout is None:
-        return dict(text=text, multi_modal=camera, type="text")
 
     triples = [tuple(int(v) for v in t[:3]) for t in point_ids]
     anchors = [int(a) for a in mask_anchors]
     masks = list(mask_scores)
-    metadata = layout.metadata
-    if intrinsics is None and any(fovs):
-        intrinsics = [fovs[i] if i < len(fovs) else None for i in range(len(metadata))]
-    camera_Ks = camera_matrices(intrinsics, metadata)
+    camera_Ks = None
+    if layout is not None:
+        if intrinsics is None and any(fovs):
+            intrinsics = [fovs[i] if i < len(fovs) else None for i in range(len(layout.metadata))]
+        camera_Ks = camera_matrices(intrinsics, layout.metadata)
 
     # As transformers' `_decode_answer`, a tag at a time, so each element keeps its tag
     tags = sorted((m for p in processor.grounding_tag_patterns for m in p.finditer(text)), key=lambda m: m.start())
-    parts, elements, on = [], [], 0
+    parts, elements, on, current = [], [], 0, ""
     for tag in tags:
-        name, coords, label = tag.group(1), tag.group(2), tag.group(3) or None
-        if tag.start() < on or processor.grounding_tag_types[name] == (None, None):
+        if tag.start() < on:
             continue
-        kind = "box3d" if name == "tracks" and CENTER_PATCH in coords else name
+        name, coords, label = tag.group(1), tag.group(2), tag.group(3) or None
         p0, m0 = text.count(POINT_LOC, 0, tag.start()), text.count(SEG_MASK, 0, tag.start())
         span_triples = triples[p0:p0 + coords.count(POINT_LOC)]
         span_anchors = anchors[m0:m0 + coords.count(SEG_MASK)]
-        if coords.strip() in (POINT_PATCH, CENTER_PATCH):
-            element = _empty_element(kind, name, label, layout)
-        else:
-            element = _decode_tag(processor, kind, name, coords, label, span_triples, span_anchors,
-                                  masks[m0:m0 + len(span_anchors)], layout, camera_Ks, mask_threshold)
-        if element is None:
-            continue
-        element["text"] = extended_tag(tag.group(0), span_triples, span_anchors)
-        parts.append(text[on:tag.start()])
+        element = None
+        if layout is not None and processor.grounding_tag_types[name] != (None, None):
+            element = _decode_clean(processor, name, coords, label, tag.group(0), span_triples, span_anchors,
+                                    masks[m0:m0 + len(span_anchors)], layout, camera_Ks, mask_threshold)
+        current += text[on:tag.start()]
         on = tag.end()
+        if element is None:
+            current += label or ""
+            continue
+        parts.append(current)
+        current = ""
         elements.append(element)
-    parts.append(text[on:])
+    parts.append(current + text[on:])
+    # Any left outside a tag the parser matched, e.g. after a malformed one
+    parts = [STANDARD_TOKEN_RE.sub("", part) for part in parts]
 
     out = [parts[0]]
     for number, (element, tail) in enumerate(zip(elements, parts[1:]), start=1):
@@ -255,6 +261,26 @@ def decode_text(processor, text: str, layout: Layout | None, point_ids=(), mask_
     if elements and no_point is not None:
         elements[0]["confidence"] = 1.0 - float(no_point)
     return dict(text="".join(out), multi_modal=elements + camera, type="text")
+
+
+def _decode_clean(processor, name, coords, label, tag_text, triples, anchors, masks, layout, camera_Ks,
+                  mask_threshold) -> dict | None:
+    """One tag's element with its `text`, or None unless it decodes and its `text` names every
+    selection with extended tokens."""
+    kind = "box3d" if name == "tracks" and CENTER_PATCH in coords else name
+    try:
+        if coords.strip() in (POINT_PATCH, CENTER_PATCH):
+            element = _empty_element(kind, name, label, layout)
+        else:
+            element = _decode_tag(processor, kind, name, coords, label, triples, anchors, masks, layout,
+                                  camera_Ks, mask_threshold)
+        if element is not None:
+            element["text"] = extended_tag(tag_text, triples, anchors)
+    except (ValueError, IndexError, KeyError, RuntimeError):
+        return None   # malformed: more location tokens than points, a stray token, ...
+    if element is None or STANDARD_TOKEN_RE.search(element["text"]):
+        return None
+    return element
 
 
 def _decode_tag(processor, kind, name, coords, label, triples, anchors, masks, layout, camera_Ks,

@@ -3625,7 +3625,8 @@ class _ChoiceStream:
         return self.collapser.feed(delta, rows)
 
     def _parse_span(self, span: str, rows: dict) -> tuple:
-        """One candidate tag, decoded: a lone placeholder and its element iff it decoded cleanly."""
+        """One candidate tag, decoded: a lone placeholder and its element iff it decoded cleanly, and
+        otherwise the span as the document's text has it, without standard grounding tokens."""
         from molmo3_vllm.document import decode_text
 
         if self.media is None:
@@ -3638,7 +3639,7 @@ class _ChoiceStream:
         elements = document["multi_modal"]
         if len(elements) == 1 and GROUNDING_MARKER_RE.fullmatch(document["text"]):
             return PLACEHOLDER, elements
-        return span, []
+        return (span if elements else document["text"]), []
 
 
 def _common(a: str, b: str) -> int:
