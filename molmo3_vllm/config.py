@@ -5,7 +5,12 @@ transformers supports one Molmo3 architecture and hard-codes its settings in the
 `config.json` leaves them out. The vLLM model reads them off the config, so `Molmo3VllmConfig`
 fills them in.
 """
-from transformers import Molmo3Config
+try:
+    from transformers import Molmo3Config
+except ImportError as e:
+    raise ImportError(
+        "molmo3-vllm needs transformers>=5.26 for Molmo3. It has to be installed after the package, "
+        "as its own step: pip install 'transformers>=5.26' (see the README)") from e
 
 #: Extended grounding tokens minted after the 152064-row vocabulary, in id order. PATCH and
 #: CENTER_PATCH carry one extra slot for the end-of-points class.

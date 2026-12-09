@@ -12,7 +12,9 @@ requires-python = ">=3.10"
 dependencies = [
     "vllm==0.26.0",
     "vllm-omni==0.26.0",
-    "transformers>=5.26",
+    # Molmo3 needs transformers>=5.26, which cannot be listed here: it requires huggingface-hub>=2.4,
+    # and vllm-omni 0.26.0's diffusers pin requires <2.0. Installed separately; see the README.
+    "transformers",
     "einops",
     "numpy",
     "pillow",

@@ -10,8 +10,23 @@ same pre-processing and document format.
 
 ```bash
 git clone git@github.com:allenai/molmo3-vllm.git && cd molmo3-vllm
-pip install -e .            # vllm==0.26.0, vllm-omni==0.26.0, transformers>=5.26
-pip install torchcodec      # for video
+pip install -e .                    # vllm==0.26.0, vllm-omni==0.26.0
+pip install "transformers>=5.26"    # Molmo3, as a separate step: see below
+pip install torchcodec              # for video
+```
+
+transformers has to be installed in its own step. Molmo3 needs transformers 5.26 or later, which
+requires `huggingface-hub>=2.4`, but vllm-omni 0.26.0 pins `diffusers==0.38.0`, which requires
+`huggingface-hub<2.0`, so a single `pip install` cannot resolve them. Installed separately, pip
+upgrades `huggingface-hub` and reports a dependency conflict for `diffusers`. The message starts with
+`ERROR:` but the install succeeds; it is expected, since `diffusers` is only used by vllm-omni's
+diffusion models, not by Molmo3.
+
+With uv, override the pin instead:
+
+```bash
+echo "huggingface-hub>=2.4,<3" > overrides.txt
+uv pip install -e . "transformers>=5.26" --override overrides.txt
 ```
 
 Installing the package registers the model with vLLM through its plugin entry points.
