@@ -189,3 +189,35 @@ def test_a_malformed_tag_never_returns_a_standard_token(processor, tag, n_points
     messages = [{"role": "assistant", "content": json.dumps(document)}]
     rewrite_echoed_groundings(messages)
     assert validate_extended_text(messages[0]["content"]) is None
+
+
+def test_tokens_replay_a_tag_that_decoded_to_nothing(processor):
+    """A box with only its anchor point is no element, but `tokens` still carries it, extended."""
+    from transformers import AutoTokenizer
+
+    from molmo3_vllm.config import Molmo3VllmConfig
+    from molmo3_vllm.serving import rewrite_echoed_groundings, validate_extended_text
+    from molmo3_vllm.tokenizer import prepare_tokenizer
+
+    text, triples = answer_for(processor, {"multi_modal": [{"type": "points", "label": "cat", "coordinates": [
+        {"mm_ix": 0, "x": 100.0, "y": 200.0}]}]}, image_layout(processor, [(640, 480)], 8))
+    box = text.replace("<points", "<box3d").replace("</points>", "</box3d>").replace(
+        '<|POINT_LOC|>1', '<|POINT_LOC|>1 1 2.23')
+    tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    prepare_tokenizer(tokenizer, MODEL)
+    config = Molmo3VllmConfig.from_pretrained(MODEL)
+    payload = {f"crop_{k}": v for k, v in pack_crop_metadata([image_crop(processor, 640, 480)]).items()}
+    payload["point_triples"] = torch.tensor(triples, dtype=torch.int32)
+    output = SimpleNamespace(token_ids=tokenizer(f"See {box}.", add_special_tokens=False)["input_ids"],
+                             multimodal_output=payload)
+
+    document = decode_request(output, tokenizer, max_crops=8, config=config)
+    assert document["multi_modal"] == [] and list(document)[-1] == "tokens"
+    (patch, subpatch, loc), = triples
+    assert document["tokens"] == (f'See <box3d coords="<|PATCH_{patch}|><|SUBPATCH_{subpatch}|>'
+                                  f'<|LOC_{loc}|>1 1 2.23<|PATCH_32768|>">cat</box3d>.')
+    messages = [{"role": "assistant", "content": json.dumps(document)}]
+    rewrite_echoed_groundings(messages)
+    assert messages[0]["content"] == document["tokens"]
+    assert validate_extended_text(document["tokens"], n_patch=config.extended_patch_tokens) is None
+    assert "tokens" not in decode_request(output, tokenizer, max_crops=8)

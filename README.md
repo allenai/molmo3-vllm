@@ -77,6 +77,8 @@ print(document["multi_modal"][0]["coordinates"][0])   # {'mm_ix': 0, 'x': 366.8,
 The document follows the HF format documented [here](https://huggingface.co/allenai/Molmo3-8B#grounding-output):
 `text` marks each grounding with a tag like `<points id="1">`, and `multi_modal` holds the elements, with
 points in pixels and normalized coordinates and masks as COCO RLE.
+`tokens` is the whole answer as the model wrote it, in the location tokens described below; it is
+what a later turn replays.
 
 The other two modes return the model's "raw" text, in which each point is written as location
 tokens that name the image patch, the sub-patch and the location within it:
@@ -122,6 +124,9 @@ Send an answer back as the assistant turn exactly as it came, in any mode:
 messages.append({"role": "assistant", "content": response.choices[0].message.content})
 messages.append({"role": "user", "content": "Now point to the cup."})
 ```
+
+A `json_objects` document is replayed from its `tokens`, so edits to its `text` or elements have no
+effect. A document without `tokens` is rebuilt from its `text` and each element's `text`.
 
 ### Video
 

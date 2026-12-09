@@ -747,9 +747,10 @@ def rewrite_echoed_groundings(messages) -> int:
     fixed by rebuilding the trained text here, before anything tokenizes it.
 
     Only assistant messages are considered, and only ones that parse as one of our documents: a
-    dict with a string `text` and a list `multi_modal`. Raises ValueError for a document whose
-    groundings cannot be rebuilt, rather than serving a prompt that differs from what the model
-    emitted.
+    dict with a string `text` and a list `multi_modal`. A document's `tokens`, when present, is the
+    turn exactly as generated and is used as is, ignoring any edit to `text` or the elements.
+    Otherwise the text is rebuilt from them, and a document whose groundings cannot be rebuilt
+    raises ValueError rather than serving a prompt that differs from what the model emitted.
     """
     rewritten = 0
     for message in messages or ():
@@ -767,7 +768,9 @@ def rewrite_echoed_groundings(messages) -> int:
         if not (isinstance(document, dict) and isinstance(document.get("text"), str)
                 and isinstance(document.get("multi_modal"), list)):
             continue
-        text = render_grounding_text(document)
+        # `tokens`, the whole turn as the model produced it, wins over the text and elements
+        tokens = document.get("tokens")
+        text = tokens if isinstance(tokens, str) else render_grounding_text(document)
         if isinstance(message, dict):
             message["content"] = text
         else:

@@ -273,8 +273,28 @@ def extended_completion_text(completion, tokenizer, config) -> str | None:
     return tokenizer.decode(rewritten, skip_special_tokens=True)
 
 
+def document_tokens(completion, tokenizer, config, truncated: bool = False) -> str | None:
+    """The whole completion in the extended format, for a `json_objects` document's `tokens`.
+
+    Plain text when it has no grounding. None on a checkpoint without extended tokens, or when the
+    grounding cannot be placed: the document then has no `tokens` and replays from its elements.
+    """
+    from molmo3_vllm.serving import strip_unclosed_tag
+
+    if not getattr(config, "uses_extended_grounding_tokens", False):
+        return None
+    try:
+        text = extended_completion_text(completion, tokenizer, config)
+    except ValueError as e:
+        print(f"[molmo3] grounding: no `tokens` for this document: {e!r}", flush=True)
+        return None
+    if text is None:
+        text = tokenizer.decode(completion_token_ids(completion, tokenizer), skip_special_tokens=True)
+    return strip_unclosed_tag(text) if truncated else text
+
+
 def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = False,
-                   mask_threshold: float = 0.5) -> dict:
+                   mask_threshold: float = 0.5, config=None) -> dict:
     """One completion's grounding as a document, from the payload alone.
 
     `{"text", "multi_modal", "type"}`: `text` names each grounding `<points id="N">label</points>`,
@@ -283,7 +303,18 @@ def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = F
 
     A generation cut off by `max_tokens` (`truncated`) has its unclosed tag dropped first: the tag
     parser needs the close to know which points the tag owns, so it could not be decoded anyway.
+
+    With `config`, the document also gets `tokens`, last: the whole turn in extended tokens, which a
+    replayed turn uses verbatim (`document_tokens`).
     """
+    document = _decode_document(completion, tokenizer, max_crops, truncated, mask_threshold)
+    tokens = None if config is None else document_tokens(completion, tokenizer, config, truncated)
+    if tokens is not None:
+        document["tokens"] = tokens
+    return document
+
+
+def _decode_document(completion, tokenizer, max_crops, truncated, mask_threshold) -> dict:
     import numpy as np
 
     from molmo3_vllm.document import decode_text, layout_from_crops, load_processor
