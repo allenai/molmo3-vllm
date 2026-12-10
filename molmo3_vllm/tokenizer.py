@@ -8,8 +8,9 @@ them in the prompt (input points) and in the `grounding_tokens` output, right af
 import json
 from functools import lru_cache
 
+from molmo3_vllm.document import N_PATCH_EXT
+
 PATCH_LOCATION = 4   # each ViT patch is split into a 4x4 grid of locations
-N_PATCH_EXT = 32768  # `<|PATCH_32768|>` is the extended format's end-of-points marker
 N_SUBPATCH_EXT = 9   # sub-patches per pooled token, up to video's 3x3
 
 

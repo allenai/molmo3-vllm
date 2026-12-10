@@ -15,7 +15,7 @@ from functools import lru_cache
 import numpy as np
 import torch
 
-from molmo3_vllm.tokenizer import N_PATCH_EXT
+N_PATCH_EXT = 32768  # `<|PATCH_32768|>` is the extended format's end-of-points marker
 
 POINT_PATCH, POINT_SUBPATCH, POINT_LOC = "<|POINT_PATCH|>", "<|POINT_SUBPATCH|>", "<|POINT_LOC|>"
 SEG_MASK, CENTER_PATCH = "<|SEG_MASK|>", "<|CENTER_PATCH|>"
