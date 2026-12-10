@@ -1271,3 +1271,20 @@ def test_the_internal_modes_are_not_served(mode):
 
     with pytest.raises(ValueError, match="unknown grounding mode"):
         resolve_grounding_mode(mode)
+
+
+def test_an_echoed_documents_tokens_win_over_its_text_and_elements():
+    """`tokens` is the turn as generated, so it replays even a tag that never became an element."""
+    tokens = ('<box3d coords="<|PATCH_50|><|SUBPATCH_1|><|LOC_3|>1 1 2.23<|PATCH_32768|>">'
+              'chair</box3d>')
+    messages = echoed({**ORACLE_DOC, "text": "edited by the client", "tokens": tokens})
+    assert rewrite_echoed_groundings(messages) == 1
+    assert messages[1]["content"] == tokens
+
+
+def test_echoed_tokens_need_no_element_text():
+    doc = {"text": '<seg id="1">cat</seg>', "tokens": "a cat", "multi_modal": [
+        {"type": "segmentation", "grounding_id": 1, "masks": []}]}
+    messages = echoed(doc)
+    assert rewrite_echoed_groundings(messages) == 1
+    assert messages[1]["content"] == "a cat"

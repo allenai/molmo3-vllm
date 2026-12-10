@@ -3309,7 +3309,8 @@ def _patch_serving_chat_grounding() -> None:
         for choice, output in zip(choices, outputs):
             document = decode_request(
                 output, tokenizer, max_crops=max_crops,
-                truncated=getattr(output, "finish_reason", None) == "length")
+                truncated=getattr(output, "finish_reason", None) == "length",
+                config=None if mode in TOKEN_MODES else hf_config)
             if mode in TOKEN_MODES:
                 text = _extended_text_or_none(output, tokenizer, hf_config)
                 if text is not None:
@@ -3565,7 +3566,8 @@ class _StreamRewriters:
             try:
                 content = json.dumps(decode_request(
                     output, self.tokenizer, max_crops=self.max_crops,
-                    truncated=getattr(output, "finish_reason", None) == "length"))
+                    truncated=getattr(output, "finish_reason", None) == "length",
+                    config=self.config))
                 document = self.documents.get(index)
                 if document is not None:
                     content = document.finish(content)
