@@ -293,7 +293,7 @@ def document_tokens(completion, tokenizer, config, truncated: bool = False) -> s
     return strip_unclosed_tag(text) if truncated else text
 
 
-def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = False,
+def decode_request(completion, tokenizer, *, truncated: bool = False,
                    mask_threshold: float = 0.5, config=None) -> dict:
     """One completion's grounding as a document, from the payload alone.
 
@@ -307,14 +307,14 @@ def decode_request(completion, tokenizer, *, max_crops: int, truncated: bool = F
     With `config`, the document also gets `tokens`, last: the whole turn in extended tokens, which a
     replayed turn uses verbatim (`document_tokens`).
     """
-    document = _decode_document(completion, tokenizer, max_crops, truncated, mask_threshold)
+    document = _decode_document(completion, tokenizer, truncated, mask_threshold)
     tokens = None if config is None else document_tokens(completion, tokenizer, config, truncated)
     if tokens is not None:
         document["tokens"] = tokens
     return document
 
 
-def _decode_document(completion, tokenizer, max_crops, truncated, mask_threshold) -> dict:
+def _decode_document(completion, tokenizer, truncated, mask_threshold) -> dict:
     import numpy as np
 
     from molmo3_vllm.document import decode_text, layout_from_crops, load_processor
@@ -342,7 +342,7 @@ def _decode_document(completion, tokenizer, max_crops, truncated, mask_threshold
         return dict(text=text, multi_modal=[], type="text")
 
     processor = load_processor(tokenizer.name_or_path)
-    layout = layout_from_crops(processor, crops, max_crops)
+    layout = layout_from_crops(crops)
     return decode_text(processor, text, layout, point_ids=triples, mask_anchors=anchors, mask_scores=masks,
                        no_point=float(no_points[0]) if no_points else None, mask_threshold=mask_threshold)
 

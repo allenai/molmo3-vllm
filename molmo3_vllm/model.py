@@ -3333,10 +3333,9 @@ def _patch_serving_chat_grounding() -> None:
         choices, *rest = result
         # Index-aligned: the original builds one choice per entry of `final_res.outputs`, in order.
         outputs = omni_outputs.request_output.outputs
-        max_crops = request_max_crops(self.model_config, request)
         for choice, output in zip(choices, outputs):
             document = decode_request(
-                output, tokenizer, max_crops=max_crops,
+                output, tokenizer,
                 truncated=getattr(output, "finish_reason", None) == "length",
                 config=None if mode in TOKEN_MODES else hf_config)
             if mode in TOKEN_MODES:
@@ -3427,9 +3426,8 @@ def _patch_serving_chat_stream_grounding() -> None:
                 yield output
 
         bound.arguments["result_generator"] = tee()
-        max_crops = request_max_crops(self.model_config, request)
-        rewriters = (_ExtendedStreamRewriters(tokenizer, hf_config, mode, max_crops) if extended
-                     else _StreamRewriters(tokenizer, hf_config, mode, max_crops))
+        rewriters = (_ExtendedStreamRewriters(tokenizer, hf_config, mode) if extended
+                     else _StreamRewriters(tokenizer, hf_config, mode))
 
         async for chunk in collapse_grounding_stream(
             original(*bound.args, **bound.kwargs),
@@ -3450,11 +3448,10 @@ class _ExtendedStreamRewriters:
     pixels, which need a full decode.
     """
 
-    def __init__(self, tokenizer, config, mode=None, max_crops: int = 8):
+    def __init__(self, tokenizer, config, mode=None):
         self.tokenizer = tokenizer
         self.config = config
         self.mode = mode
-        self.max_crops = max_crops
         self.eos = getattr(tokenizer, "eos_token_id", None)
         self.by_index: dict = {}
 
@@ -3468,7 +3465,7 @@ class _ExtendedStreamRewriters:
             return None
         try:
             return decode_request(
-                output, self.tokenizer, max_crops=self.max_crops,
+                output, self.tokenizer,
                 truncated=getattr(output, "finish_reason", None) == "length")["multi_modal"]
         except Exception as e:
             print(f"[molmo3] grounding: could not decode a streamed completion: {e!r}", flush=True)
@@ -3537,11 +3534,10 @@ class _StreamRewriters:
     this runs alongside a response that is already being delivered, so raising would truncate it.
     """
 
-    def __init__(self, tokenizer, config, mode: str, max_crops: int = 8):
+    def __init__(self, tokenizer, config, mode: str):
         self.tokenizer = tokenizer
         self.config = config
         self.mode = mode
-        self.max_crops = max_crops
         self.eos = getattr(tokenizer, "eos_token_id", None)
         self.by_index: dict = {}
         # One document assembler and one grounding counter per choice
@@ -3566,7 +3562,7 @@ class _StreamRewriters:
             state = self.by_index.get(index)
             if state is None:
                 state = self.by_index[index] = _ChoiceStream(
-                    self.tokenizer, self.eos, self.max_crops)
+                    self.tokenizer, self.eos)
             text, elements = state.push(output)
             named, self.next_ids[index] = name_groundings_in_stream(
                 text, elements, self.next_ids.get(index, 1))
@@ -3593,7 +3589,7 @@ class _StreamRewriters:
             index = getattr(output, "index", position)
             try:
                 content = json.dumps(decode_request(
-                    output, self.tokenizer, max_crops=self.max_crops,
+                    output, self.tokenizer,
                     truncated=getattr(output, "finish_reason", None) == "length",
                     config=self.config))
                 document = self.documents.get(index)
@@ -3619,10 +3615,9 @@ class _StreamRewriters:
 class _ChoiceStream:
     """The token ids and payload rows one choice has produced, turned into collapser input."""
 
-    def __init__(self, tokenizer, eos, max_crops: int):
+    def __init__(self, tokenizer, eos):
         self.tokenizer = tokenizer
         self.eos = eos
-        self.max_crops = max_crops
         self.text = ""
         self.taken: dict = {}
         self.media = None
@@ -3646,7 +3641,7 @@ class _ChoiceStream:
             if crops is not None:
                 from molmo3_vllm.document import layout_from_crops, load_processor
                 self.processor = load_processor(self.tokenizer.name_or_path)
-                self.media = layout_from_crops(self.processor, crops, self.max_crops)
+                self.media = layout_from_crops(crops)
         rows = {}
         for key in ("point_triples", "mask_scores", "mask_anchors"):
             available = _payload_rows(payload, key)

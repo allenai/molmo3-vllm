@@ -172,24 +172,53 @@ def _layout(processor, inputs, metadata, video_metadata=None) -> Layout:
     return Layout(processor._get_visuals(inputs, sizes, video_metadata)[0], metadata)
 
 
-def layout_from_crops(processor, crops, max_crops: int) -> Layout:
-    """The layout of a completion's images or video, from its crop metadata.
+def layout_from_crops(crops) -> Layout:
+    """The layout of a completion's images or video, from the crop metadata the engine reported.
 
-    Checks each image's layout against the pooled tokens the model reported, so a request served
-    with another `max_crops` fails here instead of decoding its points onto the wrong patches.
+    Each crop's `vit_patch_mapping` places its ViT patches on the patch grid and `token_pooling`
+    says which patches each pooled token reads, which is all transformers' `visuals` hold; so this
+    builds them directly rather than running the processor again.
     """
-    if "timestamps" in crops[0]:
-        return video_layout(processor, tuple(crops[0]["image_size"]), crops[0]["timestamps"])
-    sizes = []
+    visuals, metadata, offset = [], [], 0
     for index, crop in enumerate(crops):
+        mapping = torch.as_tensor(np.asarray(crop["vit_patch_mapping"]), dtype=torch.long)
+        pooling = torch.as_tensor(np.asarray(crop["token_pooling"]), dtype=torch.long)
+        is_video = "timestamps" in crop
+        grid = mapping.reshape(-1, *mapping.shape[-2:])  # (frames, rows, cols)
+
+        # Invert the mapping: the (frame, row, col) of each patch index, -1 for patches off the grid
+        # (an image's low-resolution crop) and for padding
+        on_grid = grid >= 0
+        base = int(grid[on_grid].min())
+        where = torch.full((int(grid.max()) - base + 1, 3), -1, dtype=torch.long)
+        where[grid[on_grid] - base] = torch.stack(torch.nonzero(on_grid, as_tuple=True), dim=-1)
+        relative = pooling - base
+        found = (pooling >= 0) & (relative >= 0) & (relative < len(where))
+        positions = torch.full((*pooling.shape, 3), -1, dtype=torch.long)
+        positions[found] = where[relative[found]]
+
         width, height = (int(v) for v in crop["image_size"])
-        n_tokens = image_num_tokens(processor, width, height, max_crops)
-        if n_tokens != len(crop["token_pooling"]):
-            raise ValueError(
-                f"grounding: image {index} has {len(crop['token_pooling'])} pooled tokens, but "
-                f"max_crops={max_crops} gives {n_tokens}; it was processed with other settings")
-        sizes.append((width, height))
-    return image_layout(processor, sizes, max_crops)
+        timestamps = [float(t) for t in crop["timestamps"]] if is_video else None
+        visuals.append(dict(offset=offset, positions=positions, grid_size=list(grid.shape[1:]),
+                            size=(height, width), timestamps=timestamps,
+                            image_index=None if is_video else index))
+        metadata.append(dict(size=(width, height), timestamps=np.asarray(timestamps, dtype=np.float64))
+                        if is_video else dict(size=(width, height)))
+        offset += len(pooling)
+    return Layout(visuals, metadata)
+
+
+def layout_from_inputs(processor, inputs, sizes, video_metadata=None) -> Layout:
+    """The layout of one prompt's images or video from its processor outputs, for decoding a
+    transformers generation. `sizes` is the `(width, height)` of each image or of the video, and
+    `video_metadata` what the processor returns with `return_metadata=True`."""
+    is_video = video_metadata is not None
+    hw = [(int(h), int(w)) for w, h in sizes]
+    visuals = processor._get_visuals(inputs, hw, video_metadata)[0]
+    metadata = [dict(size=(int(w), int(h))) for w, h in sizes]
+    if is_video:
+        metadata[0]["timestamps"] = np.asarray(visuals[0]["timestamps"], dtype=np.float64)
+    return Layout(visuals, metadata)
 
 
 # ── decoding ──

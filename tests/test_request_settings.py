@@ -15,7 +15,7 @@ import pytest
 pytest.importorskip("vllm")
 
 from molmo3_vllm.document import (  # noqa: E402
-    _image_inputs, image_layout, layout_from_crops, load_processor, render_document)
+    image_layout, load_processor, render_document)
 from molmo3_vllm.processing import (  # noqa: E402
     _processor_config, processor_settings, request_max_crops,
 )
@@ -70,16 +70,6 @@ def test_input_point_lands_where_it_was_given(checkpoint):
     assert abs(seen["x"] - 100) < 20 and abs(seen["y"] - 100) < 20
 
 
-def test_json_objects_decode_uses_request_layout(checkpoint):
-    request = SimpleNamespace(mm_processor_kwargs={"max_crops": 2})
-    processor = load_processor(checkpoint)
-    crops = [dict(image_size=(W, H), token_pooling=_image_inputs(processor, W, H, 2)["image_token_pooling"])]
-    layout = layout_from_crops(processor, crops, request_max_crops(checkpoint, request))
-    assert layout.metadata == [dict(size=(W, H))]
-    with pytest.raises(ValueError, match="processed with other settings"):
-        layout_from_crops(processor, crops, processor_settings(checkpoint)["max_crops"])
-
-
 def _model_config(checkpoint, **server_kwargs):
     """A model config as vLLM builds it for `--mm-processor-kwargs '<server_kwargs>'`."""
     from vllm.config.multimodal import MultiModalConfig
@@ -106,15 +96,11 @@ def test_server_mm_processor_kwargs_reach_preprocessing(checkpoint):
 
 
 def test_server_mm_processor_kwargs_reach_grounding(checkpoint):
-    """Placing and decoding points must use the deployment's `max_crops` too, or a
-    `json_objects` answer is refused as "processed with other settings"."""
+    """Placing input points must use the deployment's `max_crops` too."""
     model_config = _model_config(checkpoint, max_crops=2)
     assert request_max_crops(model_config, SimpleNamespace(mm_processor_kwargs=None)) == 2
     assert request_max_crops(model_config, SimpleNamespace(mm_processor_kwargs={"max_crops": 4})) == 4
-    processor = load_processor(checkpoint)
-    crops = [dict(image_size=(W, H), token_pooling=_image_inputs(processor, W, H, 2)["image_token_pooling"])]
-    layout = layout_from_crops(processor, crops, request_max_crops(model_config, SimpleNamespace()))
-    assert layout.metadata == [dict(size=(W, H))]
+    assert request_max_crops(model_config, SimpleNamespace()) == 2
 
 
 def test_server_mm_processor_kwargs_reach_video_loader(checkpoint):
