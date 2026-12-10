@@ -3075,7 +3075,7 @@ def _video_loader_defaults(model_config) -> dict:
             VIDEO_LOADER_KEY: {"max_frames": settings["max_frames"], "max_fps": settings["max_fps"]}}
 
 
-def _request_video_loader_kwargs(request, model_path) -> dict | None:
+def _request_video_loader_kwargs(request, model_config) -> dict | None:
     """The request's `media_io_kwargs` with its own `max_frames` / `max_fps` handed to the `molmo3`
     loader, or None when it sets neither.
 
@@ -3087,7 +3087,7 @@ def _request_video_loader_kwargs(request, model_path) -> dict | None:
     if not isinstance(overrides, Mapping) or all(
             overrides.get(k) is None for k in ("max_frames", "max_fps")):
         return None
-    settings = processor_settings(model_path, overrides)
+    settings = model_settings(model_config, overrides)
     media = dict(getattr(request, "media_io_kwargs", None) or {})
     video = dict(media.get("video") or {})
     video[VIDEO_LOADER_KEY] = {"max_frames": settings["max_frames"],
@@ -3135,8 +3135,7 @@ def _patch_chat_request() -> None:
             mm_config.media_io_kwargs = media
             _VIDEO_LOADER_CONFIGURED.add(id(mm_config))
         try:
-            media = _request_video_loader_kwargs(
-                request, getattr(getattr(self, "model_config", None), "model", None))
+            media = _request_video_loader_kwargs(request, getattr(self, "model_config", None))
             if media is not None:
                 request.media_io_kwargs = media
         except Exception as e:

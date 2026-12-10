@@ -1,6 +1,9 @@
 """A request's `max_frames` / `max_fps` must decide both the frames a video shows and the times
 its prompt prints, whichever loader sampled it."""
 import json
+import os
+import shutil
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,13 +15,21 @@ from molmo3_vllm.processing import (  # noqa: E402
     Molmo3MultiModalProcessor, Molmo3ProcessingInfo, _processor_config, uniform_frame_indices,
 )
 
+MODEL = os.environ.get("MOLMO3_TEST_MODEL", "allenai/Molmo3-4B")
 N_FRAMES, FPS = 200, 10.0   # 20 s, every frame decoded, as vLLM's generic loaders hand it over
 
 
 @pytest.fixture
 def checkpoint(tmp_path):
-    (tmp_path / "processor_config.json").write_text(
-        json.dumps({"max_crops": 8, "max_frames": 128, "max_fps": 2.0}))
+    """The checkpoint's processor and tokenizer files, with 128 frames at up to 2 fps."""
+    from huggingface_hub import snapshot_download
+    source = Path(snapshot_download(MODEL, allow_patterns=["*.json", "*.jinja"]))
+    for name in os.listdir(source):
+        shutil.copy(source / name, tmp_path / name)
+    path = tmp_path / "processor_config.json"
+    config = json.loads(path.read_text())
+    config["video_processor"].update(num_frames=128, max_fps=2.0)
+    path.write_text(json.dumps(config))
     _processor_config.cache_clear()
     yield str(tmp_path)
     _processor_config.cache_clear()
@@ -83,3 +94,14 @@ def test_request_settings_reach_the_molmo3_loader(checkpoint):
                               media_io_kwargs={"video": {VIDEO_LOADER_KEY: {"max_frames": 4}}})
     assert _request_video_loader_kwargs(request, checkpoint)["video"][VIDEO_LOADER_KEY] == {
         "max_frames": 4, "max_fps": 2.0}
+
+
+def test_deployment_settings_reach_the_molmo3_loader(checkpoint):
+    from molmo3_vllm.model import VIDEO_LOADER_KEY, _request_video_loader_kwargs
+
+    # `--mm-processor-kwargs '{"max_fps": 1}'` sits between the checkpoint's and the request's
+    config = SimpleNamespace(model=checkpoint,
+                             multimodal_config=SimpleNamespace(mm_processor_kwargs={"max_fps": 1.0}))
+    request = SimpleNamespace(mm_processor_kwargs={"max_frames": 16})
+    assert _request_video_loader_kwargs(request, config)["video"][VIDEO_LOADER_KEY] == {
+        "max_frames": 16, "max_fps": 1.0}
