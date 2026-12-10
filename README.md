@@ -6,8 +6,9 @@ image coordinates and masks as RLE encoded JSON.
 It serves the model using the huggingface checkpoint and uses the 
 same pre-processing and document format.
 
-## Install
+This code was updated on 12/20/2026 to run Molmo3 through transformer's huggingface implementation.
 
+## Install
 Molmo3 is in transformers 5.26 or later, which unfortunately creates a version conflict with
 vllm-omni through its `diffusers` dependency. As a work-around until vllm-omni gets updated, install
 the package first and then install transformers:
