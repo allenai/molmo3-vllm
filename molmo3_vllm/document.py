@@ -25,6 +25,12 @@ CAMERA_TAG_RE = re.compile(r"<camera\s+hfov=(-?[\d.]+)\s+vfov=(-?[\d.]+)\s*/?>")
 INTR_TAG_RE = re.compile(r'<intr .*?vals="([^"]*)"/?>')
 INTR_RECORD_SEP_RE = re.compile(r"[;\t:,]")
 MARKER_RE = re.compile(r'<(points|points3d|pointsn|tracks|seg|box3d|dopoints) id="(\d+)">(.*?)</\1>', re.DOTALL)
+# transformers drops `<dopoints>` tags, so this decodes them: a part's point and how it moves
+DOPOINTS_TAG_RE = re.compile(r'<(dopoints) coords="([^"]+)"(?:/>|>(?:([^<]*)</dopoints>)?)')
+# After a point's id, `0` for a part that does not move or `1 dx dy dz`, its unit motion in the camera
+# frame (x right, y down, z into the scene)
+DOPOINTS_MOTION_RE = re.compile(
+    r"\s*\d+\s+(?:(0)(?!\S)|([12])\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?))")
 
 # Fields and defaults of each element type, in order
 ELEMENT_FIELDS = {
@@ -32,6 +38,7 @@ ELEMENT_FIELDS = {
     "video_points": dict(coordinates=None, label=None, confidence=None),
     "points_3d": dict(coordinates=None, label=None, confidence=None),
     "points_normal": dict(coordinates=None, label=None, confidence=None, flags=None),
+    "dopoints": dict(coordinates=None, label=None, confidence=None),
     "video_tracks": dict(coordinates=None, label=None, confidence=None),
     "segmentation": dict(masks=None, label=None, mm_ids=None, confidence=None),
     "bounding_boxes_3d": dict(coordinates=None, label=None, K=None, confidence=None),
@@ -44,11 +51,12 @@ COORDINATE_FIELDS = {
     "video_points": ("mm_ix", "time", "x", "y"),
     "points_3d": ("mm_ix", "x", "y", "depth"),
     "points_normal": ("mm_ix", "x", "y", "nx", "ny", "nz"),
+    "dopoints": ("mm_ix", "x", "y", "dx", "dy", "dz"),
     "video_tracks": ("mm_ix", "object_id", "time", "x", "y"),
 }
 TAG_NAMES = {"points": "points", "points_3d": "points3d", "points_normal": "pointsn",
              "video_points": "points", "video_tracks": "tracks", "segmentation": "seg",
-             "bounding_boxes_3d": "box3d"}
+             "bounding_boxes_3d": "box3d", "dopoints": "dopoints"}
 
 
 @lru_cache(maxsize=4)
@@ -252,7 +260,8 @@ def decode_text(processor, text: str, layout: Layout | None, point_ids=(), mask_
         camera_Ks = camera_matrices(intrinsics, layout.metadata)
 
     # As transformers' `_decode_answer`, a tag at a time, so each element keeps its tag
-    tags = sorted((m for p in processor.grounding_tag_patterns for m in p.finditer(text)), key=lambda m: m.start())
+    patterns = (*processor.grounding_tag_patterns, DOPOINTS_TAG_RE)
+    tags = sorted((m for p in patterns for m in p.finditer(text)), key=lambda m: m.start())
     parts, elements, on, current = [], [], 0, ""
     for tag in tags:
         if tag.start() < on:
@@ -262,7 +271,7 @@ def decode_text(processor, text: str, layout: Layout | None, point_ids=(), mask_
         span_triples = triples[p0:p0 + coords.count(POINT_LOC)]
         span_anchors = anchors[m0:m0 + coords.count(SEG_MASK)]
         element = None
-        if layout is not None and processor.grounding_tag_types[name] != (None, None):
+        if layout is not None and (name == "dopoints" or processor.grounding_tag_types[name] != (None, None)):
             element = _decode_clean(processor, name, coords, label, tag.group(0), span_triples, span_anchors,
                                     masks[m0:m0 + len(span_anchors)], layout, camera_Ks, mask_threshold)
         current += text[on:tag.start()]
@@ -316,6 +325,8 @@ def _decode_tag(processor, kind, name, coords, label, triples, anchors, masks, l
                 mask_threshold) -> dict | None:
     """One tag's element, decoded by transformers and converted to the document's format."""
     visuals = layout.visuals
+    if kind == "dopoints":
+        return _decode_dopoints(processor, coords, triples, label, layout)
     if kind == "seg":
         decoded = processor._decode_masks(masks, anchors, visuals, mask_threshold)
     elif kind == "box3d":
@@ -330,6 +341,23 @@ def _decode_tag(processor, kind, name, coords, label, triples, anchors, masks, l
     if native_type is None:
         return None
     return _convert(native, native_type, label, layout.metadata, camera_Ks, is_track=name == "tracks")
+
+
+def _decode_dopoints(processor, coords, triples, label, layout) -> dict | None:
+    """A `<dopoints>` tag's element: each point with its motion `dx dy dz`, or None for each of them
+    when the part does not move or its motion was cut off."""
+    coordinates = []
+    for triple, suffix in zip(triples, coords.split(POINT_LOC)[1:]):
+        point = processor._locate_point(triple, layout.visuals)
+        if point is None:
+            continue
+        motion = DOPOINTS_MOTION_RE.match(suffix)
+        moves = motion is not None and motion.group(1) is None
+        coordinates.append((point.get("image", 0), point["x"], point["y"],
+                            *([float(v) for v in motion.groups()[2:]] if moves else [None] * 3)))
+    if not coordinates:
+        return None
+    return make_element("dopoints", layout.metadata, label=label, coordinates=coordinates)
 
 
 def _convert(element, kind, label, metadata, camera_Ks, is_track: bool) -> dict:
@@ -411,6 +439,8 @@ def _empty_element(kind, name, label, layout) -> dict | None:
         return make_element("points_3d", metadata, label=label, coordinates=[])
     if kind == "pointsn":
         return make_element("points_normal", metadata, label=label, coordinates=[], flags=[])
+    if kind == "dopoints":
+        return make_element("dopoints", metadata, label=label, coordinates=[])
     if kind in ("points", "trace"):
         if layout.is_video:
             return make_element("video_points", metadata, label=label, coordinates=[])

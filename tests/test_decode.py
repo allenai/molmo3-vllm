@@ -101,6 +101,36 @@ def test_points_on_a_second_image_decode_onto_it(processor):
     assert c["mm_ix"] == 1 and abs(c["x"] - 50) < 5 and abs(c["y"] - 60) < 5
 
 
+def test_dopoints_decode_with_their_motion(processor):
+    """Each point of a `<dopoints>` tag keeps its motion `dx dy dz`, or None for a part that does not
+    move (`0`) or whose motion was cut off, as mm_olmo's `DoPoints` decodes them."""
+    from molmo3_vllm.serving import rewrite_echoed_groundings, validate_extended_text
+
+    given = [(100.0, 200.0), (500.0, 80.0), (300.0, 400.0)]
+    text, triples = answer_for(processor, {"multi_modal": [{"type": "points", "label": "lever", "coordinates": [
+        {"mm_ix": 0, "x": x, "y": y} for x, y in given]}]}, image_layout(processor, [(640, 480)], 8))
+    loc = "<|POINT_LOC|>"
+    text = (text.replace("<points", "<dopoints").replace("</points>", "</dopoints>")
+            .replace(f"{loc}1", f"{loc}1 1 -0.60 0.00 0.80").replace(f"{loc}2", f"{loc}2 0")
+            .replace(f"{loc}3", f"{loc}3 1 0.5"))
+    output, tokenizer = completion(f"Pull the {text}.", triples, [image_crop(processor, 640, 480)])
+    document = decode_request(output, tokenizer)
+    assert document["text"] == 'Pull the <dopoints id="1">lever</dopoints>.'
+    (element,) = document["multi_modal"]
+    assert element["type"] == "dopoints" and element["label"] == "lever"
+    first, second, third = element["coordinates"]
+    assert (first["dx"], first["dy"], first["dz"]) == (-0.6, 0.0, 0.8)
+    assert all(c[k] is None for c in (second, third) for k in ("dx", "dy", "dz"))
+    assert sorted(round(c["x"] / 20) for c in element["coordinates"]) == sorted(round(x / 20) for x, _ in given)
+    assert first["x_norm"] == pytest.approx(first["x"] / 640) and "dx_norm" not in first
+    assert element["text"].startswith('<dopoints coords="<|PATCH_') and "1 -0.60 0.00 0.80" in element["text"]
+
+    messages = [{"role": "assistant", "content": json.dumps(document)}]
+    assert rewrite_echoed_groundings(messages) == 1
+    assert messages[0]["content"] == f"Pull the {element['text']}."
+    assert validate_extended_text(messages[0]["content"]) is None
+
+
 def test_a_video_point_decodes_with_its_frame_time(processor):
     times = [0.0, 0.5, 1.0]
     text, triples = answer_for(processor, {"multi_modal": [{"type": "points", "label": "rabbit", "coordinates": [
@@ -192,6 +222,7 @@ def test_no_image_is_plain_text():
     ('<points coords="<|POINT_PATCH|>">dogs</points>', "points"),
     ('<seg coords="<|POINT_PATCH|>">dogs</seg>', "segmentation"),
     ('<box3d coords="<|CENTER_PATCH|>">dogs</box3d>', "bounding_boxes_3d"),
+    ('<dopoints coords="<|POINT_PATCH|>">dogs</dopoints>', "dopoints"),
 ])
 def test_a_found_none_answer_can_be_sent_back(processor, tag, kind):
     """A tag holding only the end-of-points token decodes to an empty element, so the next turn can
