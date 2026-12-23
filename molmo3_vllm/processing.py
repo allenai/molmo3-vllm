@@ -13,6 +13,7 @@ import torch
 from PIL import ImageOps
 from PIL.Image import Image
 from transformers import BatchFeature
+from transformers.image_utils import ChannelDimension, infer_channel_dimension_format
 
 from vllm.config.multimodal import BaseDummyOptions, VideoDummyOptions
 from vllm.inputs import MultiModalDataDict
@@ -118,9 +119,15 @@ def exif_transpose(image):
 
 
 def image_size(image) -> ImageSize:
+    """An image's size as the image processor reads it. An array or tensor may be channels-first
+    (`[C, H, W]`, the torch convention, which vLLM accepts) or channels-last (`[H, W, C]`)."""
     if isinstance(image, Image):
         return ImageSize(*image.size)
-    h, w = np.asarray(image).shape[:2]
+    array = image if hasattr(image, "shape") else np.asarray(image)
+    h, w = array.shape[:2]
+    if array.ndim == 3 and infer_channel_dimension_format(
+            array, num_channels=(1, 3, 4)) == ChannelDimension.FIRST:
+        h, w = array.shape[1:]
     return ImageSize(w, h)
 
 
