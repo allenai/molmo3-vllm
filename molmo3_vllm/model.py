@@ -3261,16 +3261,21 @@ def _patch_default_max_tokens() -> None:
         from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
     except ImportError:
         return  # no OpenAI server in this process; nothing to patch
+    from vllm import SamplingParams
 
     original = OmniOpenAIServingChat._apply_request_overrides
     if getattr(original, "_molmo3_patched", False):
         return
+    # What a stage whose deploy config sets no `max_tokens` starts from; any other value was set
+    unset_max_tokens = SamplingParams().max_tokens
 
     def _apply_request_overrides(self, default_params, request, *args, **kwargs):
         params = original(self, default_params, request, *args, **kwargs)
         try:
+            deploy = getattr(default_params, "max_tokens", None)
             wanted = fallback_max_tokens(
-                request, getattr(getattr(self, "model_config", None), "max_model_len", None))
+                request, getattr(getattr(self, "model_config", None), "max_model_len", None),
+                deploy_max_tokens=None if deploy == unset_max_tokens else deploy)
             if wanted is not None:
                 params.max_tokens = wanted
         except Exception as e:
