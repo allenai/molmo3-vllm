@@ -392,7 +392,7 @@ def resolve_max_tokens(request) -> int | None:
         return None  # not a number; leave it to upstream validation to complain about
 
 
-def fallback_max_tokens(request, max_model_len) -> int | None:
+def fallback_max_tokens(request, max_model_len, deploy_max_tokens: int | None = None) -> int | None:
     """What to give a request that asked for no output limit at all, or None to leave it alone.
 
     A client that sends neither `max_tokens` nor `max_completion_tokens` is not asking for 16 tokens;
@@ -406,8 +406,12 @@ def fallback_max_tokens(request, max_model_len) -> int | None:
     when prompt + output would exceed the window; an unset request validates as output=0 and always
     passes. Writing this value onto the request would therefore turn every no-limit request into a
     400 on a long prompt -- verified: `max_tokens=max_model_len` is rejected, not clamped.
+
+    `deploy_max_tokens` is the deployment's own default, when it set one (a stage's
+    `default_sampling_params: {max_tokens: ...}` in a vllm-omni deploy config). That IS the
+    server's default, so the request keeps it rather than getting the context window.
     """
-    if max_model_len is None:
+    if max_model_len is None or deploy_max_tokens is not None:
         return None
     if getattr(request, "max_tokens", None) is not None:
         return None

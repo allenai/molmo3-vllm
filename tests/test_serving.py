@@ -139,6 +139,35 @@ def test_no_default_without_a_context_length_to_use():
     assert fallback_max_tokens(FakeRequest(max_tokens=None), None) is None
 
 
+def test_a_request_that_set_no_limit_keeps_the_deployments_default():
+    """A deploy config's `default_sampling_params: {max_tokens: ...}` is the server's default."""
+    assert fallback_max_tokens(FakeRequest(max_tokens=None), 1536, deploy_max_tokens=512) is None
+
+
+def test_the_patched_overrides_keep_the_deployments_max_tokens():
+    pytest.importorskip("vllm_omni.entrypoints.openai.serving_chat")
+    from types import SimpleNamespace
+
+    from vllm import SamplingParams
+    from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
+    from vllm_omni.entrypoints.openai.serving_chat import OmniOpenAIServingChat
+
+    from molmo3_vllm.model import _patch_default_max_tokens
+
+    _patch_default_max_tokens()
+    server = SimpleNamespace(model_config=SimpleNamespace(max_model_len=32768),
+                             _OPENAI_SAMPLING_FIELDS=OmniOpenAIServingChat._OPENAI_SAMPLING_FIELDS)
+    apply = OmniOpenAIServingChat._apply_request_overrides
+    unset = ChatCompletionRequest(model="molmo3", messages=[{"role": "user", "content": "hi"}])
+    capped = ChatCompletionRequest(model="molmo3", messages=[{"role": "user", "content": "hi"}],
+                                   max_tokens=100)
+    # The deploy config set 512: a request that asked for nothing gets it
+    assert apply(server, SamplingParams(max_tokens=512), unset).max_tokens == 512
+    # The deploy config set nothing: the context window, as before
+    assert apply(server, SamplingParams(), unset).max_tokens == 32768
+    assert apply(server, SamplingParams(max_tokens=512), capped).max_tokens == 100
+
+
 # --- dropping a cut-off tag -----------------------------------------------------------------------
 
 def test_an_unclosed_tag_is_stripped():
